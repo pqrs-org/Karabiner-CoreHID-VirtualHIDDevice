@@ -1,3 +1,4 @@
+[![Build Status](https://github.com/pqrs-org/Karabiner-CoreHID-VirtualHIDDevice/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pqrs-org/Karabiner-CoreHID-VirtualHIDDevice/actions/workflows/ci.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/license-Public%20Domain-blue.svg)](LICENSE.md)
 
 # Karabiner-CoreHID-VirtualHIDDevice
