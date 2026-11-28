@@ -1,0 +1,29 @@
+name: virtual-hid-device-service-client
+
+targets:
+  virtual-hid-device-service-client:
+    settings:
+      ARCHS: arm64
+      PRODUCT_BUNDLE_IDENTIFIER: org.pqrs.virtual-hid-device-service-client
+      OTHER_SWIFT_FLAGS: '-warnings-as-errors'
+      DEAD_CODE_STRIPPING: 'YES'
+      SWIFT_VERSION: '6.0'
+      SYSTEM_HEADER_SEARCH_PATHS:
+        - ../../vendor/vendor/include
+        - ../../include
+    type: tool
+    platform: macOS
+    deploymentTarget: 15.0
+    sources:
+      - path: src
+        compilerFlags:
+          - -Wall
+          - -Werror
+          - '-std=c++23'
+      - path: ../../vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m
+        compilerFlags:
+          - -Wall
+          - -Werror
+          - -fno-objc-arc
+    dependencies:
+      - sdk: Foundation.framework

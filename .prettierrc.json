@@ -1,0 +1,20 @@
+{
+    "semi": false,
+    "singleQuote": true,
+    "tabWidth": 4,
+
+    "overrides": [
+        {
+            "files": ["*.yml", "*.yaml", ".clang-format"],
+            "options": {
+                "tabWidth": 2
+            }
+        },
+        {
+            "files": ".swift-format",
+            "options": {
+                "parser": "json"
+            }
+        }
+    ]
+}

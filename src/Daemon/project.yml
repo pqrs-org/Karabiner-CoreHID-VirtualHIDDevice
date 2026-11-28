@@ -1,0 +1,50 @@
+name: Karabiner-CoreHID-VirtualHIDDevice-Daemon
+
+targets:
+  Karabiner-CoreHID-VirtualHIDDevice-Daemon:
+    settings:
+      ARCHS: arm64
+      PRODUCT_BUNDLE_IDENTIFIER: org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-Daemon
+      ASSETCATALOG_COMPILER_APPICON_NAME: VirtualDeviceManager
+      CODE_SIGN_ENTITLEMENTS: ''
+      CODE_SIGN_IDENTITY: '-'
+      CODE_SIGN_STYLE: Manual
+      OTHER_SWIFT_FLAGS: '-warnings-as-errors'
+      DEAD_CODE_STRIPPING: 'YES'
+      SWIFT_OBJC_BRIDGING_HEADER: include/virtual_device_parameters.h
+      SWIFT_VERSION: '6.0'
+      SYSTEM_HEADER_SEARCH_PATHS:
+        - ../../vendor/vendor/include
+        - ../../include
+      HEADER_SEARCH_PATHS:
+        - include
+      OTHER_LDFLAGS:
+        - ../../vendor/vendor/src/spdlog-build/build/Release/libspdlog.a
+    type: application
+    platform: macOS
+    deploymentTarget: 15.0
+    sources:
+      - path: src/AccessibilityPermission.swift
+      - path: src/VirtualDevice.swift
+      - path: src/main.cpp
+        compilerFlags:
+          - -Wall
+          - -Werror
+          - -DSPDLOG_COMPILED_LIB
+          - '-std=c++23'
+      - path: ../../vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m
+        compilerFlags:
+          - -Wall
+          - -Werror
+          - -fno-objc-arc
+      - path: ../../vendor/vendor/src/pqrs/osx/process_info
+      - path: Resources
+        excludes:
+          - Info.plist.in
+      - path: ../../files/icons/v2/VirtualDeviceManager.icon
+    dependencies:
+      - sdk: ApplicationServices.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreHID.framework
+      - sdk: Foundation.framework
+      - sdk: SystemConfiguration.framework

@@ -1,0 +1,435 @@
+#pragma once
+
+// (C) Copyright Takayama Fumihiko 2026.
+// Distributed under the Boost Software License, Version 1.0.
+// (See https://www.boost.org/LICENSE_1_0.txt)
+
+#include "constants.hpp"
+#include "hid_report.hpp"
+#include "parameters.hpp"
+#include "protocol.hpp"
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <nod/nod.hpp>
+#include <optional>
+#include <pqrs/dispatcher.hpp>
+#include <pqrs/gsl.hpp>
+#include <pqrs/hid.hpp>
+#include <pqrs/osx/xpc.hpp>
+#include <string>
+#include <system_error>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace pqrs::karabiner::virtual_hid_device_service::corehid {
+namespace xpc = pqrs::osx::xpc;
+class client final : public dispatcher::extra::dispatcher_client {
+private:
+  // Keep the guard first so member initialization failures also detach.
+  pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
+
+public:
+  // Signals (invoked from the dispatcher thread)
+
+  nod::signal<void(const std::string&)> warning_reported;
+  // Emitted after the daemon confirms the protocol version.
+  nod::signal<void()> connected;
+  nod::signal<void(const std::error_code&)> connect_failed;
+  nod::signal<void()> closed;
+  nod::signal<void(const std::error_code&)> error_occurred;
+  nod::signal<void(bool)> virtual_hid_keyboard_ready;
+  nod::signal<void(bool)> virtual_hid_pointing_ready;
+
+  // Methods
+
+  client()
+      : dispatcher_client() {
+    dispatcher_client_constructor_exception_guard_.initialize();
+  }
+
+  ~client() override {
+    detach_from_dispatcher([this] {
+      client_ = nullptr;
+    });
+  }
+
+  void async_start() {
+    enqueue_to_dispatcher([this] {
+      if (client_) {
+        return;
+      }
+
+      create_client();
+
+      if (client_) {
+        client_->async_start();
+      }
+    });
+  }
+
+  void async_stop() {
+    enqueue_to_dispatcher([this] {
+      ++transport_generation_;
+      checking_peer_id_.reset();
+      peer_id_.reset();
+      client_ = nullptr;
+
+      clear_state();
+    });
+  }
+
+  void async_virtual_hid_keyboard_initialize(const pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters& parameters) {
+    enqueue_to_dispatcher([this, parameters] {
+      if (last_virtual_hid_keyboard_ready_ == true &&
+          last_virtual_hid_keyboard_parameters_ == parameters) {
+        return;
+      }
+
+      auto request = protocol::make_request(parameters);
+      if (!request) {
+        error_occurred(std::make_error_code(std::errc::invalid_argument));
+        return;
+      }
+
+      last_virtual_hid_keyboard_parameters_ = parameters;
+      send_request(std::move(*request));
+    });
+  }
+
+  void async_virtual_hid_keyboard_terminate() {
+    enqueue_to_dispatcher([this] {
+      last_virtual_hid_keyboard_parameters_.reset();
+      send_request(protocol::make_request(protocol::command::keyboard_terminate));
+    });
+  }
+
+  void async_virtual_hid_keyboard_reset() {
+    async_request(protocol::command::keyboard_reset);
+  }
+
+  void async_virtual_hid_pointing_initialize(const virtual_hid_pointing_parameters& parameters) {
+    enqueue_to_dispatcher([this, parameters] {
+      if (last_virtual_hid_pointing_ready_ == true &&
+          last_virtual_hid_pointing_parameters_ == parameters) {
+        return;
+      }
+
+      auto request = protocol::make_request(parameters);
+      if (!request) {
+        error_occurred(std::make_error_code(std::errc::invalid_argument));
+        return;
+      }
+
+      last_virtual_hid_pointing_parameters_ = parameters;
+      send_request(std::move(*request));
+    });
+  }
+
+  void async_virtual_hid_pointing_terminate() {
+    enqueue_to_dispatcher([this] {
+      last_virtual_hid_pointing_parameters_.reset();
+      send_request(protocol::make_request(protocol::command::pointing_terminate));
+    });
+  }
+
+  void async_virtual_hid_pointing_reset() {
+    async_request(protocol::command::pointing_reset);
+  }
+
+  void async_post_report(const hid_report::keyboard_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::keyboard,
+                                         report));
+  }
+
+  void async_post_report(const hid_report::consumer_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::keyboard,
+                                         report));
+  }
+
+  void async_post_report(const hid_report::apple_vendor_keyboard_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::keyboard,
+                                         report));
+  }
+
+  void async_post_report(const hid_report::apple_vendor_top_case_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::keyboard,
+                                         report));
+  }
+
+  void async_post_report(const hid_report::generic_desktop_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::keyboard,
+                                         report));
+  }
+
+  void async_post_report(const hid_report::pointing_input& report) {
+    async_send_report(make_report_buffer(protocol::report_type::pointing,
+                                         report));
+  }
+
+private:
+  // A signal handler can destroy the client on the dispatcher thread.
+  auto make_attachment_check() const {
+    return [this, lifetime = std::weak_ptr{lifetime_}] {
+      return !lifetime.expired() && attached();
+    };
+  }
+
+  // This method is executed in the dispatcher thread.
+  void clear_state() {
+    last_virtual_hid_keyboard_ready_ = std::nullopt;
+    last_virtual_hid_pointing_ready_ = std::nullopt;
+    last_virtual_hid_keyboard_parameters_ = std::nullopt;
+    last_virtual_hid_pointing_parameters_ = std::nullopt;
+    notify_readiness(false, false);
+  }
+
+  // This method is executed in the dispatcher thread.
+  void create_client() {
+    client_ = std::make_unique<xpc::client>(
+        weak_dispatcher_,
+        xpc::client_options({
+            .common_parameters = {
+                .max_message_size = constants::xpc_max_message_size,
+            },
+            .client_parameters = {
+                .service_name = constants::get_mach_service_name(),
+                .privileged = true,
+            },
+        }));
+
+    const auto generation = ++transport_generation_;
+
+    client_->peer_ready.connect([this, generation](const auto& peer) {
+      if (!peer.identity || peer.identity->get_euid() != 0) {
+        client_->async_cancel_peer(peer.id);
+        enqueue_transport_callback(generation, [this] {
+          warning_reported("The XPC service is not running as root.");
+        });
+        return;
+      }
+
+      check_peer_version(generation, peer.id);
+    });
+
+    client_->connection_retry_scheduled.connect([this, generation](const auto& error) {
+      enqueue_transport_callback(generation, [this, error] {
+        connect_failed(error);
+      });
+    });
+
+    client_->peer_interrupted.connect([this, generation](const auto& peer) {
+      handle_peer_closed(generation, peer.id);
+    });
+
+    client_->peer_invalidated.connect([this, generation](const auto& peer, const auto& error) {
+      if (peer_id_ == peer.id) {
+        enqueue_transport_callback(generation, [this, error] {
+          error_occurred(error);
+        });
+      }
+      handle_peer_closed(generation, peer.id);
+    });
+
+    client_->client_recovery_required.connect([this, generation](const auto& recovery) {
+      checking_peer_id_.reset();
+      if (peer_id_) {
+        handle_peer_closed(generation, *peer_id_);
+      }
+      enqueue_transport_callback(generation, [this, error = recovery.error] {
+        connect_failed(error);
+      });
+
+      // Terminal failures require a new transport. Allow async_stop to cancel the retry.
+      enqueue_to_dispatcher(
+          [this, generation, action = recovery.recommended_action] {
+            if (generation != transport_generation_) {
+              return;
+            }
+
+            client_ = nullptr;
+            if (action != xpc::client_recovery_action::correct_configuration) {
+              create_client();
+              client_->async_start();
+            }
+          },
+          when_now() + std::chrono::seconds(1));
+    });
+
+    client_->message_received.connect([this, generation](const auto& peer, const auto& buffer) {
+      if (peer_id_ == peer.id) {
+        enqueue_transport_callback(generation, [this, buffer] {
+          handle_message(*buffer);
+        });
+      }
+    });
+  }
+
+  void check_peer_version(uint64_t generation, xpc::peer_id peer_id) {
+    checking_peer_id_ = peer_id;
+    client_->async_request({
+        .id = peer_id,
+        .data = std::make_shared<const std::vector<uint8_t>>(protocol::make_version_message()),
+        .completion = [this, generation, peer_id](auto result) {
+          if (generation != transport_generation_ || checking_peer_id_ != peer_id) {
+            return;
+          }
+          checking_peer_id_.reset();
+
+          if (!result) {
+            enqueue_transport_callback(generation, [this, error = result.error()] {
+              connect_failed(error);
+            });
+            return;
+          }
+
+          const auto daemon_version = protocol::read_version(**result);
+          if (daemon_version != protocol::version) {
+            enqueue_transport_callback(generation, [this, daemon_version] {
+              const auto is_attached = make_attachment_check();
+              warning_reported(daemon_version
+                                   ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
+                                         ", daemon " + std::to_string(*daemon_version)
+                                   : "The daemon did not return a valid XPC protocol version.");
+              if (is_attached()) {
+                connect_failed(std::make_error_code(std::errc::protocol_not_supported));
+              }
+            });
+            return;
+          }
+
+          peer_id_ = peer_id;
+          enqueue_transport_callback(generation, [this, peer_id] {
+            if (peer_id_ == peer_id) {
+              const auto is_attached = make_attachment_check();
+              connected();
+              if (is_attached()) {
+                handle_status({false, false});
+              }
+            }
+          });
+        },
+    });
+  }
+
+  void handle_peer_closed(uint64_t generation, xpc::peer_id peer_id) {
+    if (checking_peer_id_ == peer_id) {
+      checking_peer_id_.reset();
+    }
+    if (peer_id_ == peer_id) {
+      peer_id_.reset();
+      enqueue_transport_callback(generation, [this] {
+        const auto is_attached = make_attachment_check();
+        closed();
+        if (is_attached()) {
+          clear_state();
+        }
+      });
+    }
+  }
+
+  // A forwarded callback can still be queued when async_stop replaces its transport.
+  void enqueue_transport_callback(uint64_t generation, auto callback) {
+    enqueue_to_dispatcher([this, generation, callback = std::move(callback)] {
+      if (generation == transport_generation_) {
+        callback();
+      }
+    });
+  }
+
+  // This method is executed in the dispatcher thread.
+  void handle_message(const std::vector<uint8_t>& buffer) {
+    const auto status = protocol::read_status(buffer);
+    if (!status) {
+      warning_reported("virtual_hid_device_service::client: invalid status payload");
+      return;
+    }
+
+    handle_status(*status);
+  }
+
+  void handle_status(const protocol::device_status& status) {
+    last_virtual_hid_keyboard_ready_ = status.keyboard_ready;
+    last_virtual_hid_pointing_ready_ = status.pointing_ready;
+    notify_readiness(status.keyboard_ready, status.pointing_ready);
+  }
+
+  void notify_readiness(bool keyboard_ready, bool pointing_ready) {
+    const auto is_attached = make_attachment_check();
+    virtual_hid_keyboard_ready(keyboard_ready);
+    if (is_attached()) {
+      virtual_hid_pointing_ready(pointing_ready);
+    }
+  }
+
+  void async_request(protocol::command command) {
+    enqueue_to_dispatcher([this, command] {
+      send_request(protocol::make_request(command));
+    });
+  }
+
+  void async_send_report(pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> request_buffer) {
+    enqueue_to_dispatcher([this, request_buffer] {
+      // Input reports describe transient state and must not be replayed after reconnection.
+      if (client_ && peer_id_) {
+        client_->async_send(*peer_id_, request_buffer);
+      }
+    });
+  }
+
+  // Send from the dispatcher thread to preserve the order of client operations.
+  void send_request(std::vector<uint8_t> request) {
+    if (!client_) {
+      return;
+    }
+    if (!peer_id_) {
+      enqueue_transport_callback(transport_generation_, [this] {
+        error_occurred(xpc::make_error_code(xpc::errc::not_ready));
+      });
+      return;
+    }
+
+    client_->async_request({
+        .id = *peer_id_,
+        .data = std::make_shared<const std::vector<uint8_t>>(std::move(request)),
+        .completion = [this, generation = transport_generation_](auto result) {
+          if (result && protocol::is_accepted(**result)) {
+            return;
+          }
+
+          const auto error = result ? std::make_error_code(std::errc::protocol_error) : result.error();
+          enqueue_transport_callback(generation, [this, error] {
+            // Let callers retry initialization after either a transport error or a rejected request.
+            last_virtual_hid_keyboard_parameters_.reset();
+            last_virtual_hid_pointing_parameters_.reset();
+            error_occurred(error);
+          });
+        },
+    });
+  }
+
+  template <typename T>
+  pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> make_report_buffer(protocol::report_type type, const T& report) const {
+    static_assert(std::is_trivially_copyable_v<T>);
+
+    auto buffer = std::make_shared<std::vector<uint8_t>>(1 + sizeof(report));
+    buffer->front() = std::to_underlying(type);
+    std::memcpy(buffer->data() + 1, std::addressof(report), sizeof(report));
+    return buffer;
+  }
+
+  const std::shared_ptr<const void> lifetime_{std::make_shared<const bool>(true)};
+  std::unique_ptr<xpc::client> client_;
+  uint64_t transport_generation_{0};
+  std::optional<xpc::peer_id> checking_peer_id_;
+  std::optional<xpc::peer_id> peer_id_;
+
+  std::optional<bool> last_virtual_hid_keyboard_ready_;
+  std::optional<bool> last_virtual_hid_pointing_ready_;
+
+  std::optional<pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters> last_virtual_hid_keyboard_parameters_;
+  std::optional<virtual_hid_pointing_parameters> last_virtual_hid_pointing_parameters_;
+};
+} // namespace pqrs::karabiner::virtual_hid_device_service::corehid

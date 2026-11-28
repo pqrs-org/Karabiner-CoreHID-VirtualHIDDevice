@@ -1,0 +1,40 @@
+name: Karabiner-CoreHID-VirtualHIDDevice-SMAppServiceExample
+
+targets:
+  Karabiner-CoreHID-VirtualHIDDevice-SMAppServiceExample:
+    settings:
+      ARCHS: arm64
+      PRODUCT_BUNDLE_IDENTIFIER: org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-SMAppServiceExample
+      ASSETCATALOG_COMPILER_APPICON_NAME: VirtualDeviceManager
+      # SMAppService requires codesigning
+      CODE_SIGN_ENTITLEMENTS: ''
+      CODE_SIGN_IDENTITY: 'Apple Development'
+      CODE_SIGN_STYLE: Automatic
+      # Sign to Run Locally
+      CODE_SIGN_IDENTITY[sdk=macosx*]: '-'
+      OTHER_SWIFT_FLAGS: '-warnings-as-errors'
+      DEAD_CODE_STRIPPING: 'YES'
+      SWIFT_VERSION: '6.0'
+    type: application
+    platform: macOS
+    deploymentTarget: 15.0
+    sources:
+      - path: src
+      - path: Resources
+        excludes:
+          - Info.plist.in
+      - path: ../../files/icons/v2/VirtualDeviceManager.icon
+      - path: build/launchd/LaunchDaemons/org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-Daemon.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchDaemons
+    # Keep the daemon's Developer ID signature when the sample uses another identity.
+    postBuildScripts:
+      - name: Embed the signed CoreHID daemon
+        basedOnDependencyAnalysis: false
+        path: scripts/embed-daemon.sh
+        shell: /bin/bash
+    dependencies:
+      - sdk: ServiceManagement.framework
+      - sdk: SwiftUI.framework
