@@ -147,3 +147,11 @@ Only root processes can send requests because a client can generate keyboard and
 
 The client and daemon must support the same XPC protocol version.
 See [protocol.hpp](include/pqrs/karabiner/virtual_hid_device_service/corehid/protocol.hpp) for the message format.
+
+## Refreshing vendored dependencies
+
+Run the following command from the repository root.
+
+```shell
+make -C vendor update
+```

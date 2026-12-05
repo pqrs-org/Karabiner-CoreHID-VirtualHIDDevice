@@ -29,7 +29,9 @@ check-staple:
 
 .PHONY: format clang-format swift-format shell-format ruff-format prettier-format
 
+.PHONY: format
 format: clang-format swift-format shell-format ruff-format prettier-format
+	clang-format -i -- vendor/pqrs-vendor-lock.json
 
 clang-format:
 	git ls-files -z -- $(CLANG_FORMAT_FILES) | xargs -0 clang-format -i
