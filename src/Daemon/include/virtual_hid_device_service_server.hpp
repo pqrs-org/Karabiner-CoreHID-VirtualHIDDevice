@@ -12,6 +12,7 @@
 #include <pqrs/signal_slot/scoped_connection.hpp>
 #include <span>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace xpc = pqrs::osx::xpc;
@@ -49,6 +50,7 @@ private:
     server_connection_.reset();
     server_ = nullptr;
     virtual_hid_device_service_clients_manager_ = nullptr;
+    blocked_peers_.clear();
   }
 
   static bool is_allowed_peer(const xpc::peer_context& peer) {
@@ -56,11 +58,27 @@ private:
     return peer.identity && peer.identity->get_euid() == 0;
   }
 
+  // A reply can also be rejected if the session has already ended. Leave
+  // teardown to XPC and ignore callbacks queued for the peer in the meantime.
+  void handle_rejected_submission(xpc::peer_id peer_id, const char* message_type) {
+    if (blocked_peers_.insert(peer_id).second) {
+      logger::get_logger()->warn("peer_id:{0} XPC rejected {1}; ignoring further traffic until disconnect", peer_id, message_type);
+    }
+  }
+
+  void handle_peer_closed(xpc::peer_id peer_id) {
+    blocked_peers_.erase(peer_id);
+    virtual_hid_device_service_clients_manager_->erase_client(peer_id);
+  }
+
   void create_server() {
     virtual_hid_device_service_clients_manager_ = std::make_unique<virtual_hid_device_service_clients_manager>(weak_dispatcher_);
     clients_manager_connection_ = virtual_hid_device_service_clients_manager_->connect({
         .status_changed = [this](auto peer_id, const auto& status) {
-          server_->async_send(peer_id, std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)));
+          if (!blocked_peers_.contains(peer_id) &&
+              !server_->async_send(peer_id, std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)))) {
+            handle_rejected_submission(peer_id, "status notification");
+          }
         },
         .report_queue_overflowed = [this](auto peer_id) {
           logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
@@ -111,21 +129,29 @@ private:
           }
         },
         .peer_interrupted = [this](const auto& peer) {
-          virtual_hid_device_service_clients_manager_->erase_client(peer.id);
+          handle_peer_closed(peer.id);
         },
         .peer_invalidated = [this](const auto& peer, const auto&) {
-          virtual_hid_device_service_clients_manager_->erase_client(peer.id);
+          handle_peer_closed(peer.id);
         },
         // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
         .message_received = [this](const auto& peer, const auto& buffer) {
-          if (is_allowed_peer(peer) && virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
+          if (is_allowed_peer(peer) && !blocked_peers_.contains(peer.id) &&
+              virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
             handle_report(peer.id, *buffer);
           }
         },
         .request_received = [this](const auto& context, const auto& buffer) {
-          if (is_allowed_peer(context.peer)) {
-            server_->async_reply(context.reply,
-                                 std::make_shared<const std::vector<uint8_t>>(handle_peer_request(context.peer.id, *buffer)));
+          const auto peer_id = context.peer.id;
+          if (!is_allowed_peer(context.peer) || blocked_peers_.contains(peer_id)) {
+            return;
+          }
+
+          // Processing a request can also submit a status notification.
+          auto reply = handle_peer_request(peer_id, *buffer);
+          if (!blocked_peers_.contains(peer_id) &&
+              !server_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(std::move(reply)))) {
+            handle_rejected_submission(peer_id, "reply");
           }
         },
     });
@@ -262,4 +288,5 @@ private:
   std::unique_ptr<xpc::listener> server_;
   pqrs::signal_slot::scoped_connection server_connection_;
   pqrs::signal_slot::scoped_connection clients_manager_connection_;
+  std::unordered_set<xpc::peer_id> blocked_peers_;
 };

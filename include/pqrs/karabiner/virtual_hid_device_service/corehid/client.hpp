@@ -293,17 +293,20 @@ private:
           handle_peer_closed(generation, peer.id);
         },
         .peer_invalidated = [this, generation](const auto& peer, const auto& error) {
-          if (peer_id_ == peer.id) {
+          if (checking_peer_id_ == peer.id && error == xpc::make_error_code(xpc::errc::send_queue_full)) {
+            // Invalidation can reach the dispatcher before the version request's completion.
             enqueue_transport_callback(generation, [this, error] {
-              notify<&handlers::error_occurred>(error);
+              notify<&handlers::connect_failed>(error);
             });
           }
-          handle_peer_closed(generation, peer.id);
+          handle_peer_error(generation, peer.id, error);
         },
         .message_received = [this, generation](const auto& peer, const auto& buffer) {
           if (peer_id_ == peer.id) {
-            enqueue_transport_callback(generation, [this, buffer] {
-              handle_message(*buffer);
+            enqueue_transport_callback(generation, [this, peer_id = peer.id, buffer] {
+              if (peer_id_ == peer_id) {
+                handle_message(*buffer);
+              }
             });
           }
         },
@@ -355,6 +358,15 @@ private:
           });
         },
     });
+  }
+
+  void handle_peer_error(uint64_t generation, xpc::peer_id peer_id, const std::error_code& error) {
+    if (peer_id_ == peer_id) {
+      enqueue_transport_callback(generation, [this, error] {
+        notify<&handlers::error_occurred>(error);
+      });
+    }
+    handle_peer_closed(generation, peer_id);
   }
 
   void handle_peer_closed(uint64_t generation, xpc::peer_id peer_id) {
@@ -416,8 +428,9 @@ private:
   void async_send_report(pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> request_buffer) {
     enqueue_to_dispatcher([this, request_buffer] {
       // Input reports describe transient state and must not be replayed after reconnection.
-      if (client_ && peer_id_) {
-        client_->async_send(*peer_id_, request_buffer);
+      if (client_ && peer_id_ && !client_->async_send(*peer_id_, request_buffer)) {
+        // Reports fit an empty XPC queue. Congestion invalidates this peer and XPC reconnects.
+        handle_peer_error(transport_generation_, *peer_id_, xpc::make_error_code(xpc::errc::send_queue_full));
       }
     });
   }
@@ -434,19 +447,26 @@ private:
       return;
     }
 
+    const auto peer_id = *peer_id_;
     client_->async_request({
-        .id = *peer_id_,
+        .id = peer_id,
         .data = std::make_shared<const std::vector<uint8_t>>(std::move(request)),
-        .completion = [this, generation = transport_generation_](auto result) {
-          if (result && protocol::is_accepted(**result)) {
+        .completion = [this, generation = transport_generation_, peer_id](auto result) {
+          if (generation != transport_generation_ || peer_id_ != peer_id ||
+              (result && protocol::is_accepted(**result))) {
             return;
           }
 
           const auto error = result ? std::make_error_code(std::errc::protocol_error) : result.error();
+          if (error == xpc::make_error_code(xpc::errc::send_queue_full)) {
+            handle_peer_error(generation, peer_id, error);
+            return;
+          }
+
+          // Let callers retry initialization after either a transport error or a rejected request.
+          last_virtual_hid_keyboard_parameters_.reset();
+          last_virtual_hid_pointing_parameters_.reset();
           enqueue_transport_callback(generation, [this, error] {
-            // Let callers retry initialization after either a transport error or a rejected request.
-            last_virtual_hid_keyboard_parameters_.reset();
-            last_virtual_hid_pointing_parameters_.reset();
             notify<&handlers::error_occurred>(error);
           });
         },
