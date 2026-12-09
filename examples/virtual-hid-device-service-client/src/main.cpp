@@ -50,105 +50,106 @@ int main() {
   // client1
   //
 
-  client1->warning_reported.connect([](auto&& message) {
-    std::cout << "warning: " << message << std::endl;
-  });
+  auto client1_connection = client1->connect({
+      .warning_reported = [](auto&& message) {
+        std::cout << "warning: " << message << std::endl;
+      },
+      .connected = [&client1, &client_mutex, keyboard_parameters, pointing_parameters] {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        if (!client1 || exit_flag) {
+          return;
+        }
 
-  client1->connected.connect([&client1, &client_mutex, keyboard_parameters, pointing_parameters] {
-    std::lock_guard<std::mutex> lock(client_mutex);
-    if (!client1 || exit_flag) {
-      return;
-    }
+        std::cout << "connected" << std::endl;
 
-    std::cout << "connected" << std::endl;
+        client1->async_virtual_hid_keyboard_initialize(keyboard_parameters);
+        client1->async_virtual_hid_pointing_initialize(pointing_parameters);
+      },
+      .connect_failed = [](auto&& error_code) {
+        std::cout << "connect_failed " << error_code << std::endl;
+      },
+      .closed = [] {
+        std::cout << "closed" << std::endl;
+      },
+      .error_occurred = [](auto&& error_code) {
+        std::cout << "error_occurred " << error_code << std::endl;
+      },
+      .virtual_hid_keyboard_ready = [&client1, &client_mutex, &keyboard_thread1, &keyboard_thread_mutex](auto&& ready) {
+        if (!keyboard_thread1) {
+          std::cout << "virtual_hid_keyboard_ready " << ready << std::endl;
+        }
 
-    client1->async_virtual_hid_keyboard_initialize(keyboard_parameters);
-    client1->async_virtual_hid_pointing_initialize(pointing_parameters);
-  });
-  client1->connect_failed.connect([](auto&& error_code) {
-    std::cout << "connect_failed " << error_code << std::endl;
-  });
-  client1->closed.connect([] {
-    std::cout << "closed" << std::endl;
-  });
-  client1->error_occurred.connect([](auto&& error_code) {
-    std::cout << "error_occurred " << error_code << std::endl;
-  });
-  client1->virtual_hid_keyboard_ready.connect([&client1, &client_mutex, &keyboard_thread1, &keyboard_thread_mutex](auto&& ready) {
-    if (!keyboard_thread1) {
-      std::cout << "virtual_hid_keyboard_ready " << ready << std::endl;
-    }
+        if (ready && !exit_flag) {
+          std::lock_guard<std::mutex> lock(keyboard_thread_mutex);
 
-    if (ready && !exit_flag) {
-      std::lock_guard<std::mutex> lock(keyboard_thread_mutex);
+          if (!keyboard_thread1) {
+            keyboard_thread1 = std::make_unique<std::thread>([&client1, &client_mutex] {
+              std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-      if (!keyboard_thread1) {
-        keyboard_thread1 = std::make_unique<std::thread>([&client1, &client_mutex] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-          {
-            std::lock_guard<std::mutex> lock(client_mutex);
-
-            if (client1 && !exit_flag) {
-              // key down (shift+e)
               {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
-                report.modifiers.insert(pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::modifier::left_shift);
-                report.keys.insert(type_safe::get(pqrs::hid::usage::keyboard_or_keypad::keyboard_e));
-                client1->async_post_report(report);
-              }
+                std::lock_guard<std::mutex> lock(client_mutex);
 
-              // key up
-              {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
-                client1->async_post_report(report);
-              }
+                if (client1 && !exit_flag) {
+                  // key down (shift+e)
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
+                    report.modifiers.insert(pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::modifier::left_shift);
+                    report.keys.insert(type_safe::get(pqrs::hid::usage::keyboard_or_keypad::keyboard_e));
+                    client1->async_post_report(report);
+                  }
 
-              // key down (dpad down)
-              {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::generic_desktop_input report;
-                report.keys.insert(type_safe::get(pqrs::hid::usage::generic_desktop::dpad_down));
-                client1->async_post_report(report);
-              }
+                  // key up
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
+                    client1->async_post_report(report);
+                  }
 
-              // key up
-              {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::generic_desktop_input report;
-                client1->async_post_report(report);
+                  // key down (dpad down)
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::generic_desktop_input report;
+                    report.keys.insert(type_safe::get(pqrs::hid::usage::generic_desktop::dpad_down));
+                    client1->async_post_report(report);
+                  }
+
+                  // key up
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::generic_desktop_input report;
+                    client1->async_post_report(report);
+                  }
+                }
               }
-            }
+            });
           }
-        });
-      }
-    }
-  });
-  client1->virtual_hid_pointing_ready.connect([&client1, &client_mutex, &pointing_thread1, &pointing_thread_mutex](auto&& ready) {
-    if (!pointing_thread1) {
-      std::cout << "virtual_hid_pointing_ready " << ready << std::endl;
-    }
+        }
+      },
+      .virtual_hid_pointing_ready = [&client1, &client_mutex, &pointing_thread1, &pointing_thread_mutex](auto&& ready) {
+        if (!pointing_thread1) {
+          std::cout << "virtual_hid_pointing_ready " << ready << std::endl;
+        }
 
-    if (ready && !exit_flag) {
-      std::lock_guard<std::mutex> lock(pointing_thread_mutex);
+        if (ready && !exit_flag) {
+          std::lock_guard<std::mutex> lock(pointing_thread_mutex);
 
-      if (!pointing_thread1) {
-        pointing_thread1 = std::make_unique<std::thread>([&client1, &client_mutex] {
-          for (int i = 0; i < 400 && !exit_flag; ++i) {
-            {
-              std::lock_guard<std::mutex> lock(client_mutex);
+          if (!pointing_thread1) {
+            pointing_thread1 = std::make_unique<std::thread>([&client1, &client_mutex] {
+              for (int i = 0; i < 400 && !exit_flag; ++i) {
+                {
+                  std::lock_guard<std::mutex> lock(client_mutex);
 
-              if (client1) {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::pointing_input report;
-                report.x = static_cast<uint8_t>(static_cast<int8_t>(std::cos(0.1 * i) * 20));
-                report.y = static_cast<uint8_t>(static_cast<int8_t>(std::sin(0.1 * i) * 20));
-                client1->async_post_report(report);
+                  if (client1) {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::pointing_input report;
+                    report.x = static_cast<uint8_t>(static_cast<int8_t>(std::cos(0.1 * i) * 20));
+                    report.y = static_cast<uint8_t>(static_cast<int8_t>(std::sin(0.1 * i) * 20));
+                    client1->async_post_report(report);
+                  }
+                }
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
               }
-            }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
           }
-        });
-      }
-    }
+        }
+      },
   });
 
   client1->async_start();
@@ -157,41 +158,43 @@ int main() {
   // client2
   //
 
-  client2->connected.connect([&client2, &client_mutex, keyboard_parameters] {
-    std::lock_guard<std::mutex> lock(client_mutex);
-    if (client2 && !exit_flag) {
-      client2->async_virtual_hid_keyboard_initialize(keyboard_parameters);
-    }
-  });
-  client2->virtual_hid_keyboard_ready.connect([&client2, &client_mutex, &keyboard_thread2, &keyboard_thread_mutex](auto&& ready) {
-    if (ready && !exit_flag) {
-      std::lock_guard<std::mutex> lock(keyboard_thread_mutex);
+  auto client2_connection = client2->connect({
+      .connected = [&client2, &client_mutex, keyboard_parameters] {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        if (client2 && !exit_flag) {
+          client2->async_virtual_hid_keyboard_initialize(keyboard_parameters);
+        }
+      },
+      .virtual_hid_keyboard_ready = [&client2, &client_mutex, &keyboard_thread2, &keyboard_thread_mutex](auto&& ready) {
+        if (ready && !exit_flag) {
+          std::lock_guard<std::mutex> lock(keyboard_thread_mutex);
 
-      if (!keyboard_thread2) {
-        keyboard_thread2 = std::make_unique<std::thread>([&client2, &client_mutex] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+          if (!keyboard_thread2) {
+            keyboard_thread2 = std::make_unique<std::thread>([&client2, &client_mutex] {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
-          {
-            std::lock_guard<std::mutex> lock(client_mutex);
-
-            if (client2 && !exit_flag) {
-              // key down (g)
               {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
-                report.keys.insert(type_safe::get(pqrs::hid::usage::keyboard_or_keypad::keyboard_g));
-                client2->async_post_report(report);
-              }
+                std::lock_guard<std::mutex> lock(client_mutex);
 
-              // key up
-              {
-                pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
-                client2->async_post_report(report);
+                if (client2 && !exit_flag) {
+                  // key down (g)
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
+                    report.keys.insert(type_safe::get(pqrs::hid::usage::keyboard_or_keypad::keyboard_g));
+                    client2->async_post_report(report);
+                  }
+
+                  // key up
+                  {
+                    pqrs::karabiner::virtual_hid_device_service::corehid::hid_report::keyboard_input report;
+                    client2->async_post_report(report);
+                  }
+                }
               }
-            }
+            });
           }
-        });
-      }
-    }
+        }
+      },
   });
 
   client2->async_start();
@@ -215,6 +218,9 @@ int main() {
   //
 
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+  client1_connection.reset();
+  client2_connection.reset();
 
   {
     // Destruction waits for dispatcher callbacks, so release the lock first.

@@ -3,14 +3,18 @@
 #include "logger.hpp"
 #include "virtual_device.hpp"
 #include <chrono>
+#include <cstdio>
+#include <exception>
+#include <functional>
 #include <memory>
-#include <nod/nod.hpp>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/hid_report.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/parameters.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/protocol.hpp>
 #include <pqrs/osx/xpc/types.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
+#include <pqrs/signal_slot/signal.hpp>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -25,8 +29,27 @@ private:
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  nod::signal<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed;
-  nod::signal<void(pqrs::osx::xpc::peer_id)> report_queue_overflowed;
+  struct handlers final {
+    std::function<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed{};
+    std::function<void(pqrs::osx::xpc::peer_id)> report_queue_overflowed{};
+  };
+
+  // Keep the returned connection while dispatcher notifications are needed.
+  [[nodiscard]] pqrs::signal_slot::scoped_connection connect(handlers callbacks) {
+    if (!callbacks.status_changed && !callbacks.report_queue_overflowed) {
+      return {};
+    }
+
+    return notifications_.connect([callbacks = std::move(callbacks)](const notification& deliver) {
+      try {
+        deliver(callbacks);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "CoreHID clients manager: notification handler threw: %s\n", error.what());
+      } catch (...) {
+        std::fputs("CoreHID clients manager: notification handler threw an unknown exception\n", stderr);
+      }
+    });
+  }
 
   explicit virtual_hid_device_service_clients_manager(std::weak_ptr<pqrs::dispatcher::dispatcher> weak_dispatcher)
       : dispatcher_client(weak_dispatcher) {
@@ -299,11 +322,22 @@ private:
     return it == client_entries_.end() ? nullptr : it->second.get();
   }
 
+  using notification = std::function<void(const handlers&)>;
+
+  template <auto Member, typename... Args>
+  void notify(const Args&... args) {
+    notifications_([&](const handlers& callbacks) {
+      if (const auto& callback = callbacks.*Member) {
+        callback(args...);
+      }
+    });
+  }
+
   void handle_report_queue_overflow(pqrs::osx::xpc::peer_id peer_id) {
     // Destroy both devices immediately. Keep the peer ID until XPC disconnects so
     // a queued version check cannot recreate devices on the outgoing connection.
     client_entries_.at(peer_id).reset();
-    report_queue_overflowed(peer_id);
+    notify<&handlers::report_queue_overflowed>(peer_id);
   }
 
   void check_status_changed(pqrs::osx::xpc::peer_id peer_id,
@@ -311,7 +345,7 @@ private:
     const auto status = entry.make_status();
     if (entry.last_status != status) {
       entry.last_status = status;
-      status_changed(peer_id, status);
+      notify<&handlers::status_changed>(peer_id, status);
     }
   }
 
@@ -335,6 +369,7 @@ private:
     }
   }
 
+  pqrs::signal_slot::signal<void(const notification&)> notifications_;
   std::unordered_map<pqrs::osx::xpc::peer_id, std::unique_ptr<client_entry>> client_entries_;
 
   // Construct after potentially throwing members; destruction requires detach.

@@ -9,6 +9,7 @@
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/constants.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/hid_report.hpp>
 #include <pqrs/osx/xpc.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
 #include <span>
 #include <unistd.h>
 #include <vector>
@@ -44,6 +45,8 @@ public:
 private:
   // Destroy the client entries along with the server that assigned their peer IDs.
   void cleanup() noexcept {
+    clients_manager_connection_.reset();
+    server_connection_.reset();
     server_ = nullptr;
     virtual_hid_device_service_clients_manager_ = nullptr;
   }
@@ -55,12 +58,14 @@ private:
 
   void create_server() {
     virtual_hid_device_service_clients_manager_ = std::make_unique<virtual_hid_device_service_clients_manager>(weak_dispatcher_);
-    virtual_hid_device_service_clients_manager_->status_changed.connect([this](auto peer_id, const auto& status) {
-      server_->async_send(peer_id, std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)));
-    });
-    virtual_hid_device_service_clients_manager_->report_queue_overflowed.connect([this](auto peer_id) {
-      logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
-      server_->async_cancel_peer(peer_id);
+    clients_manager_connection_ = virtual_hid_device_service_clients_manager_->connect({
+        .status_changed = [this](auto peer_id, const auto& status) {
+          server_->async_send(peer_id, std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)));
+        },
+        .report_queue_overflowed = [this](auto peer_id) {
+          logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
+          server_->async_cancel_peer(peer_id);
+        },
     });
 
     server_ = std::make_unique<xpc::listener>(
@@ -74,59 +79,55 @@ private:
             },
         }));
 
-    server_->listener_started.connect([] {
-      logger::get_logger()->debug("virtual_hid_device_service_server: listener started");
-    });
+    server_connection_ = server_->connect({
+        .listener_started = [] {
+          logger::get_logger()->debug("virtual_hid_device_service_server: listener started");
+        },
+        .listener_recovery_required = [this](const auto& request) {
+          logger::get_logger()->error("virtual_hid_device_service_server: XPC listener failed: {0}",
+                                      request.error.message());
+          switch (request.recommended_action) {
+            case xpc::listener_recovery_action::recreate_listener:
+              // Destroy the failed listener and its peer state after signal delivery returns.
+              enqueue_to_dispatcher(
+                  [this] {
+                    cleanup();
+                    create_server();
+                  },
+                  when_now() + std::chrono::seconds(1));
+              break;
 
-    server_->listener_recovery_required.connect([this](const auto& request) {
-      logger::get_logger()->error("virtual_hid_device_service_server: XPC listener failed: {0}",
-                                  request.error.message());
-      switch (request.recommended_action) {
-        case xpc::listener_recovery_action::recreate_listener:
-          // Destroy the failed listener and its peer state after signal delivery returns.
-          enqueue_to_dispatcher(
-              [this] {
-                cleanup();
-                create_server();
-              },
-              when_now() + std::chrono::seconds(1));
-          break;
-
-        case xpc::listener_recovery_action::restart_process:
-          // Let launchd restore the Mach service through the normal shutdown path.
-          kill(getpid(), SIGTERM);
-          break;
-        case xpc::listener_recovery_action::correct_configuration:
-          break;
-      }
-    });
-
-    server_->peer_ready.connect([this](const auto& peer) {
-      if (!is_allowed_peer(peer)) {
-        server_->async_cancel_peer(peer.id);
-      }
-    });
-
-    server_->peer_interrupted.connect([this](const auto& peer) {
-      virtual_hid_device_service_clients_manager_->erase_client(peer.id);
-    });
-
-    server_->peer_invalidated.connect([this](const auto& peer, const auto&) {
-      virtual_hid_device_service_clients_manager_->erase_client(peer.id);
-    });
-
-    // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
-    server_->message_received.connect([this](const auto& peer, const auto& buffer) {
-      if (is_allowed_peer(peer) && virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
-        handle_report(peer.id, *buffer);
-      }
-    });
-
-    server_->request_received.connect([this](const auto& context, const auto& buffer) {
-      if (is_allowed_peer(context.peer)) {
-        server_->async_reply(context.reply,
-                             std::make_shared<const std::vector<uint8_t>>(handle_peer_request(context.peer.id, *buffer)));
-      }
+            case xpc::listener_recovery_action::restart_process:
+              // Let launchd restore the Mach service through the normal shutdown path.
+              kill(getpid(), SIGTERM);
+              break;
+            case xpc::listener_recovery_action::correct_configuration:
+              break;
+          }
+        },
+        .peer_ready = [this](const auto& peer) {
+          if (!is_allowed_peer(peer)) {
+            server_->async_cancel_peer(peer.id);
+          }
+        },
+        .peer_interrupted = [this](const auto& peer) {
+          virtual_hid_device_service_clients_manager_->erase_client(peer.id);
+        },
+        .peer_invalidated = [this](const auto& peer, const auto&) {
+          virtual_hid_device_service_clients_manager_->erase_client(peer.id);
+        },
+        // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
+        .message_received = [this](const auto& peer, const auto& buffer) {
+          if (is_allowed_peer(peer) && virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
+            handle_report(peer.id, *buffer);
+          }
+        },
+        .request_received = [this](const auto& context, const auto& buffer) {
+          if (is_allowed_peer(context.peer)) {
+            server_->async_reply(context.reply,
+                                 std::make_shared<const std::vector<uint8_t>>(handle_peer_request(context.peer.id, *buffer)));
+          }
+        },
     });
 
     server_->async_start();
@@ -259,4 +260,6 @@ private:
 
   std::unique_ptr<virtual_hid_device_service_clients_manager> virtual_hid_device_service_clients_manager_;
   std::unique_ptr<xpc::listener> server_;
+  pqrs::signal_slot::scoped_connection server_connection_;
+  pqrs::signal_slot::scoped_connection clients_manager_connection_;
 };

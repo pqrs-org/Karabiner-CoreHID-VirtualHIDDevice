@@ -10,14 +10,18 @@
 #include "protocol.hpp"
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <memory>
-#include <nod/nod.hpp>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/xpc.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
+#include <pqrs/signal_slot/signal.hpp>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -32,16 +36,41 @@ private:
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  // Signals (invoked from the dispatcher thread)
+  struct handlers final {
+    std::function<void(const std::string&)> warning_reported{};
+    // Emitted after the daemon confirms the protocol version.
+    std::function<void()> connected{};
+    std::function<void(const std::error_code&)> connect_failed{};
+    std::function<void()> closed{};
+    std::function<void(const std::error_code&)> error_occurred{};
+    std::function<void(bool)> virtual_hid_keyboard_ready{};
+    std::function<void(bool)> virtual_hid_pointing_ready{};
+  };
 
-  nod::signal<void(const std::string&)> warning_reported;
-  // Emitted after the daemon confirms the protocol version.
-  nod::signal<void()> connected;
-  nod::signal<void(const std::error_code&)> connect_failed;
-  nod::signal<void()> closed;
-  nod::signal<void(const std::error_code&)> error_occurred;
-  nod::signal<void(bool)> virtual_hid_keyboard_ready;
-  nod::signal<void(bool)> virtual_hid_pointing_ready;
+  // Handlers run on the dispatcher thread. Keep the returned connection while
+  // notifications are needed and reset or destroy it outside its callbacks.
+  // Handler exceptions are reported to stderr and delivery continues.
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers callbacks) {
+    if (!callbacks.warning_reported &&
+        !callbacks.connected &&
+        !callbacks.connect_failed &&
+        !callbacks.closed &&
+        !callbacks.error_occurred &&
+        !callbacks.virtual_hid_keyboard_ready &&
+        !callbacks.virtual_hid_pointing_ready) {
+      return {};
+    }
+
+    return notifications_.connect([callbacks = std::move(callbacks)](const notification& deliver) {
+      try {
+        deliver(callbacks);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "CoreHID client: notification handler threw: %s\n", error.what());
+      } catch (...) {
+        std::fputs("CoreHID client: notification handler threw an unknown exception\n", stderr);
+      }
+    });
+  }
 
   // Methods
 
@@ -52,7 +81,7 @@ public:
 
   ~client() override {
     detach_from_dispatcher([this] {
-      client_ = nullptr;
+      reset_transport();
     });
   }
 
@@ -75,7 +104,7 @@ public:
       ++transport_generation_;
       checking_peer_id_.reset();
       peer_id_.reset();
-      client_ = nullptr;
+      reset_transport();
 
       clear_state();
     });
@@ -90,7 +119,7 @@ public:
 
       auto request = protocol::make_request(parameters);
       if (!request) {
-        error_occurred(std::make_error_code(std::errc::invalid_argument));
+        notify<&handlers::error_occurred>(std::make_error_code(std::errc::invalid_argument));
         return;
       }
 
@@ -119,7 +148,7 @@ public:
 
       auto request = protocol::make_request(parameters);
       if (!request) {
-        error_occurred(std::make_error_code(std::errc::invalid_argument));
+        notify<&handlers::error_occurred>(std::make_error_code(std::errc::invalid_argument));
         return;
       }
 
@@ -170,6 +199,17 @@ public:
   }
 
 private:
+  using notification = std::function<void(const handlers&)>;
+
+  template <auto Member, typename... Args>
+  void notify(const Args&... args) {
+    notifications_([&](const handlers& callbacks) {
+      if (const auto& callback = callbacks.*Member) {
+        callback(args...);
+      }
+    });
+  }
+
   // A signal handler can destroy the client on the dispatcher thread.
   auto make_attachment_check() const {
     return [this, lifetime = std::weak_ptr{lifetime_}] {
@@ -184,6 +224,12 @@ private:
     last_virtual_hid_keyboard_parameters_ = std::nullopt;
     last_virtual_hid_pointing_parameters_ = std::nullopt;
     notify_readiness(false, false);
+  }
+
+  // This method is executed in the dispatcher thread.
+  void reset_transport() {
+    client_connection_.reset();
+    client_ = nullptr;
   }
 
   // This method is executed in the dispatcher thread.
@@ -202,68 +248,65 @@ private:
 
     const auto generation = ++transport_generation_;
 
-    client_->peer_ready.connect([this, generation](const auto& peer) {
-      if (!peer.identity || peer.identity->get_euid() != 0) {
-        client_->async_cancel_peer(peer.id);
-        enqueue_transport_callback(generation, [this] {
-          warning_reported("The XPC service is not running as root.");
-        });
-        return;
-      }
+    client_connection_ = client_->connect({
+        .client_recovery_required = [this, generation](const auto& recovery) {
+          checking_peer_id_.reset();
+          if (peer_id_) {
+            handle_peer_closed(generation, *peer_id_);
+          }
+          enqueue_transport_callback(generation, [this, error = recovery.error] {
+            notify<&handlers::connect_failed>(error);
+          });
 
-      check_peer_version(generation, peer.id);
-    });
+          // Terminal failures require a new transport. Allow async_stop to cancel the retry.
+          enqueue_to_dispatcher(
+              [this, generation, action = recovery.recommended_action] {
+                if (generation != transport_generation_) {
+                  return;
+                }
 
-    client_->connection_retry_scheduled.connect([this, generation](const auto& error) {
-      enqueue_transport_callback(generation, [this, error] {
-        connect_failed(error);
-      });
-    });
+                reset_transport();
+                if (action != xpc::client_recovery_action::correct_configuration) {
+                  create_client();
+                  client_->async_start();
+                }
+              },
+              when_now() + std::chrono::seconds(1));
+        },
+        .connection_retry_scheduled = [this, generation](const auto& error) {
+          enqueue_transport_callback(generation, [this, error] {
+            notify<&handlers::connect_failed>(error);
+          });
+        },
+        .peer_ready = [this, generation](const auto& peer) {
+          if (!peer.identity || peer.identity->get_euid() != 0) {
+            client_->async_cancel_peer(peer.id);
+            enqueue_transport_callback(generation, [this] {
+              notify<&handlers::warning_reported>("The XPC service is not running as root.");
+            });
+            return;
+          }
 
-    client_->peer_interrupted.connect([this, generation](const auto& peer) {
-      handle_peer_closed(generation, peer.id);
-    });
-
-    client_->peer_invalidated.connect([this, generation](const auto& peer, const auto& error) {
-      if (peer_id_ == peer.id) {
-        enqueue_transport_callback(generation, [this, error] {
-          error_occurred(error);
-        });
-      }
-      handle_peer_closed(generation, peer.id);
-    });
-
-    client_->client_recovery_required.connect([this, generation](const auto& recovery) {
-      checking_peer_id_.reset();
-      if (peer_id_) {
-        handle_peer_closed(generation, *peer_id_);
-      }
-      enqueue_transport_callback(generation, [this, error = recovery.error] {
-        connect_failed(error);
-      });
-
-      // Terminal failures require a new transport. Allow async_stop to cancel the retry.
-      enqueue_to_dispatcher(
-          [this, generation, action = recovery.recommended_action] {
-            if (generation != transport_generation_) {
-              return;
-            }
-
-            client_ = nullptr;
-            if (action != xpc::client_recovery_action::correct_configuration) {
-              create_client();
-              client_->async_start();
-            }
-          },
-          when_now() + std::chrono::seconds(1));
-    });
-
-    client_->message_received.connect([this, generation](const auto& peer, const auto& buffer) {
-      if (peer_id_ == peer.id) {
-        enqueue_transport_callback(generation, [this, buffer] {
-          handle_message(*buffer);
-        });
-      }
+          check_peer_version(generation, peer.id);
+        },
+        .peer_interrupted = [this, generation](const auto& peer) {
+          handle_peer_closed(generation, peer.id);
+        },
+        .peer_invalidated = [this, generation](const auto& peer, const auto& error) {
+          if (peer_id_ == peer.id) {
+            enqueue_transport_callback(generation, [this, error] {
+              notify<&handlers::error_occurred>(error);
+            });
+          }
+          handle_peer_closed(generation, peer.id);
+        },
+        .message_received = [this, generation](const auto& peer, const auto& buffer) {
+          if (peer_id_ == peer.id) {
+            enqueue_transport_callback(generation, [this, buffer] {
+              handle_message(*buffer);
+            });
+          }
+        },
     });
   }
 
@@ -280,7 +323,7 @@ private:
 
           if (!result) {
             enqueue_transport_callback(generation, [this, error = result.error()] {
-              connect_failed(error);
+              notify<&handlers::connect_failed>(error);
             });
             return;
           }
@@ -289,12 +332,12 @@ private:
           if (daemon_version != protocol::version) {
             enqueue_transport_callback(generation, [this, daemon_version] {
               const auto is_attached = make_attachment_check();
-              warning_reported(daemon_version
-                                   ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
-                                         ", daemon " + std::to_string(*daemon_version)
-                                   : "The daemon did not return a valid XPC protocol version.");
+              notify<&handlers::warning_reported>(daemon_version
+                                                      ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
+                                                            ", daemon " + std::to_string(*daemon_version)
+                                                      : "The daemon did not return a valid XPC protocol version.");
               if (is_attached()) {
-                connect_failed(std::make_error_code(std::errc::protocol_not_supported));
+                notify<&handlers::connect_failed>(std::make_error_code(std::errc::protocol_not_supported));
               }
             });
             return;
@@ -304,7 +347,7 @@ private:
           enqueue_transport_callback(generation, [this, peer_id] {
             if (peer_id_ == peer_id) {
               const auto is_attached = make_attachment_check();
-              connected();
+              notify<&handlers::connected>();
               if (is_attached()) {
                 handle_status({false, false});
               }
@@ -322,7 +365,7 @@ private:
       peer_id_.reset();
       enqueue_transport_callback(generation, [this] {
         const auto is_attached = make_attachment_check();
-        closed();
+        notify<&handlers::closed>();
         if (is_attached()) {
           clear_state();
         }
@@ -343,7 +386,7 @@ private:
   void handle_message(const std::vector<uint8_t>& buffer) {
     const auto status = protocol::read_status(buffer);
     if (!status) {
-      warning_reported("virtual_hid_device_service::client: invalid status payload");
+      notify<&handlers::warning_reported>("virtual_hid_device_service::client: invalid status payload");
       return;
     }
 
@@ -358,9 +401,9 @@ private:
 
   void notify_readiness(bool keyboard_ready, bool pointing_ready) {
     const auto is_attached = make_attachment_check();
-    virtual_hid_keyboard_ready(keyboard_ready);
+    notify<&handlers::virtual_hid_keyboard_ready>(keyboard_ready);
     if (is_attached()) {
-      virtual_hid_pointing_ready(pointing_ready);
+      notify<&handlers::virtual_hid_pointing_ready>(pointing_ready);
     }
   }
 
@@ -386,7 +429,7 @@ private:
     }
     if (!peer_id_) {
       enqueue_transport_callback(transport_generation_, [this] {
-        error_occurred(xpc::make_error_code(xpc::errc::not_ready));
+        notify<&handlers::error_occurred>(xpc::make_error_code(xpc::errc::not_ready));
       });
       return;
     }
@@ -404,7 +447,7 @@ private:
             // Let callers retry initialization after either a transport error or a rejected request.
             last_virtual_hid_keyboard_parameters_.reset();
             last_virtual_hid_pointing_parameters_.reset();
-            error_occurred(error);
+            notify<&handlers::error_occurred>(error);
           });
         },
     });
@@ -420,8 +463,10 @@ private:
     return buffer;
   }
 
+  signal_slot::signal<void(const notification&)> notifications_;
   const std::shared_ptr<const void> lifetime_{std::make_shared<const bool>(true)};
   std::unique_ptr<xpc::client> client_;
+  signal_slot::scoped_connection client_connection_;
   uint64_t transport_generation_{0};
   std::optional<xpc::peer_id> checking_peer_id_;
   std::optional<xpc::peer_id> peer_id_;

@@ -8,6 +8,7 @@
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/client.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 
 struct virtual_device_handle {
@@ -219,8 +220,10 @@ int main() {
     using status_update = std::pair<pqrs::osx::xpc::peer_id, protocol::device_status>;
     std::vector<status_update> status_updates;
     virtual_hid_device_service_clients_manager manager(dispatcher);
-    manager.status_changed.connect([&](auto peer_id, const auto& response) {
-      status_updates.emplace_back(peer_id, response);
+    auto status_connection = manager.connect({
+        .status_changed = [&](auto peer_id, const auto& response) {
+          status_updates.emplace_back(peer_id, response);
+        },
     });
     ok &= !manager.has_client(keyboard_peer);
     manager.create_client(keyboard_peer);
@@ -280,10 +283,12 @@ int main() {
     ok &= live_devices == 0;
 
     std::vector<pqrs::osx::xpc::peer_id> disconnected_peers;
-    manager.report_queue_overflowed.connect([&](auto peer_id) {
-      disconnected_peers.push_back(peer_id);
-      ok &= !manager.has_client(peer_id);
-      ok &= live_devices == 1;
+    auto overflow_connection = manager.connect({
+        .report_queue_overflowed = [&](auto peer_id) {
+          disconnected_peers.push_back(peer_id);
+          ok &= !manager.has_client(peer_id);
+          ok &= live_devices == 1;
+        },
     });
     manager.create_client(keyboard_peer);
     manager.initialize_keyboard(keyboard_peer, keyboard_parameters);
@@ -318,24 +323,40 @@ int main() {
 
   {
     pqrs::karabiner::virtual_hid_device_service::corehid::client client;
+    bool disconnected_notified = false;
+    bool throwing_notified = false;
     bool keyboard_notified = false;
     bool pointing_notified = false;
-    client.virtual_hid_keyboard_ready.connect([&](bool ready) {
-      keyboard_notified = !ready;
-      client.detach_from_dispatcher();
+    auto disconnected = client.connect({
+        .virtual_hid_keyboard_ready = [&](bool) {
+          disconnected_notified = true;
+        },
     });
-    client.virtual_hid_pointing_ready.connect([&](bool) {
-      pointing_notified = true;
+    disconnected.reset();
+    auto throwing = client.connect({
+        .virtual_hid_keyboard_ready = [&](bool) {
+          throwing_notified = true;
+          throw std::runtime_error("test handler error");
+        },
+    });
+    auto readiness_connection = client.connect({
+        .virtual_hid_keyboard_ready = [&](bool ready) {
+          keyboard_notified = !ready;
+          client.detach_from_dispatcher();
+        },
+        .virtual_hid_pointing_ready = [&](bool) {
+          pointing_notified = true;
+        },
     });
 
     std::promise<bool> result;
     auto future = result.get_future();
     client.async_stop();
     task.enqueue_to_dispatcher([&] {
-      result.set_value(keyboard_notified && !pointing_notified);
+      result.set_value(!disconnected_notified && throwing_notified && keyboard_notified && !pointing_notified);
     });
     if (!future.get()) {
-      std::fprintf(stderr, "Client readiness notifications continued after detach\n");
+      std::fprintf(stderr, "Client readiness subscription checks failed\n");
       passed = false;
     }
   }
