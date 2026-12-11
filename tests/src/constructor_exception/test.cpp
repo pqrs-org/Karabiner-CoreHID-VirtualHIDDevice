@@ -208,7 +208,7 @@ int main() {
   task.enqueue_to_dispatcher([&] {
     auto ok = check_constructor("client_entry", [&] {
       auto manager = std::make_unique<virtual_hid_device_service_clients_manager>(dispatcher);
-      manager->create_client(pqrs::osx::xpc::peer_id{1});
+      manager->create_client(pqrs::osx::xpc::peer_id{1}, pqrs::osx::xpc::session_id{11});
       return manager;
     });
 
@@ -217,17 +217,21 @@ int main() {
     static_assert(!std::is_default_constructible_v<virtual_hid_pointing_parameters>);
     const auto keyboard_peer = pqrs::osx::xpc::peer_id{1};
     const auto pointing_peer = pqrs::osx::xpc::peer_id{2};
+    const auto keyboard_session = pqrs::osx::xpc::session_id{11};
+    const auto pointing_session = pqrs::osx::xpc::session_id{12};
+    const auto replacement_keyboard_session = pqrs::osx::xpc::session_id{13};
     using status_update = std::pair<pqrs::osx::xpc::peer_id, protocol::device_status>;
     std::vector<status_update> status_updates;
     virtual_hid_device_service_clients_manager manager(dispatcher);
     auto status_connection = manager.connect({
+        // .report_queue_overflowed is omitted here because the overflow checks subscribe below.
         .status_changed = [&](auto peer_id, const auto& response) {
           status_updates.emplace_back(peer_id, response);
         },
     });
     ok &= !manager.has_client(keyboard_peer);
-    manager.create_client(keyboard_peer);
-    manager.create_client(pointing_peer);
+    manager.create_client(keyboard_peer, keyboard_session);
+    manager.create_client(pointing_peer, pointing_session);
     ok &= manager.has_client(keyboard_peer) && manager.has_client(pointing_peer);
     ok &= status_updates.empty();
     const pqrs::hid::vendor_id::value_t vendor_id{0x16c0};
@@ -282,37 +286,42 @@ int main() {
     manager.terminate_pointing(pointing_peer);
     ok &= live_devices == 0;
 
-    std::vector<pqrs::osx::xpc::peer_id> disconnected_peers;
+    using disconnected_session = std::pair<pqrs::osx::xpc::peer_id, pqrs::osx::xpc::session_id>;
+    std::vector<disconnected_session> disconnected_sessions;
     auto overflow_connection = manager.connect({
-        .report_queue_overflowed = [&](auto peer_id) {
-          disconnected_peers.push_back(peer_id);
+        // .status_changed is omitted here because status_connection already records it.
+        .report_queue_overflowed = [&](auto peer_id, auto session) {
+          disconnected_sessions.emplace_back(peer_id, session);
           ok &= !manager.has_client(peer_id);
           ok &= live_devices == 1;
         },
     });
-    manager.create_client(keyboard_peer);
+    manager.create_client(keyboard_peer, keyboard_session);
     manager.initialize_keyboard(keyboard_peer, keyboard_parameters);
     manager.initialize_pointing(keyboard_peer, pointing_parameters);
     manager.initialize_pointing(pointing_peer, pointing_parameters);
     report_queue_full = true;
     manager.post_keyboard_report(keyboard_peer, report, 0, report.size());
-    ok &= disconnected_peers == std::vector{keyboard_peer};
+    ok &= disconnected_sessions == std::vector<disconnected_session>{{keyboard_peer, keyboard_session}};
     ok &= manager.has_client(pointing_peer);
 
     // A version check queued before the disconnect cannot recreate the client.
-    manager.create_client(keyboard_peer);
+    manager.create_client(keyboard_peer, keyboard_session);
     manager.initialize_keyboard(keyboard_peer, keyboard_parameters);
     ok &= !manager.has_client(keyboard_peer);
     ok &= live_devices == 1;
 
     manager.erase_client(keyboard_peer);
-    manager.create_client(keyboard_peer);
+    manager.create_client(keyboard_peer, replacement_keyboard_session);
     manager.initialize_keyboard(keyboard_peer, keyboard_parameters);
     manager.initialize_pointing(keyboard_peer, pointing_parameters);
     const auto reports_before_reset = posted_keyboard_reports.size();
     report_queue_full = true;
     manager.virtual_hid_keyboard_reset(keyboard_peer);
-    ok &= disconnected_peers == std::vector{keyboard_peer, keyboard_peer};
+    ok &= disconnected_sessions == std::vector<disconnected_session>{
+                                       {keyboard_peer, keyboard_session},
+                                       {keyboard_peer, replacement_keyboard_session},
+                                   };
     ok &= posted_keyboard_reports.size() == reports_before_reset;
     if (!ok) {
       std::fprintf(stderr, "CoreHID client lifecycle checks failed\n");
@@ -327,13 +336,20 @@ int main() {
     bool throwing_notified = false;
     bool keyboard_notified = false;
     bool pointing_notified = false;
+    // .warning_reported, .connected, .connect_failed, .closed, and
+    // .error_occurred are omitted below because these subscriptions only
+    // test readiness delivery during async_stop.
     auto disconnected = client.connect({
+        // .virtual_hid_pointing_ready is omitted because the disconnect check
+        // uses keyboard readiness as its probe.
         .virtual_hid_keyboard_ready = [&](bool) {
           disconnected_notified = true;
         },
     });
     disconnected.reset();
     auto throwing = client.connect({
+        // .virtual_hid_pointing_ready is omitted here because this subscription
+        // injects a keyboard callback failure; readiness_connection checks pointing.
         .virtual_hid_keyboard_ready = [&](bool) {
           throwing_notified = true;
           throw std::runtime_error("test handler error");

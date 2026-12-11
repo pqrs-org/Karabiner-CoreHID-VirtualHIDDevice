@@ -159,11 +159,23 @@ int main() {
   //
 
   auto client2_connection = client2->connect({
+      .warning_reported = [](const auto& message) {
+        std::cout << "client2 warning: " << message << std::endl;
+      },
       .connected = [&client2, &client_mutex, keyboard_parameters] {
         std::lock_guard<std::mutex> lock(client_mutex);
         if (client2 && !exit_flag) {
           client2->async_virtual_hid_keyboard_initialize(keyboard_parameters);
         }
+      },
+      .connect_failed = [](const auto& error_code) {
+        std::cout << "client2 connect_failed " << error_code << std::endl;
+      },
+      .closed = [] {
+        std::cout << "client2 closed" << std::endl;
+      },
+      .error_occurred = [](const auto& error_code) {
+        std::cout << "client2 error_occurred " << error_code << std::endl;
       },
       .virtual_hid_keyboard_ready = [&client2, &client_mutex, &keyboard_thread2, &keyboard_thread_mutex](auto&& ready) {
         if (ready && !exit_flag) {
@@ -195,6 +207,7 @@ int main() {
           }
         }
       },
+      // .virtual_hid_pointing_ready is omitted because client2 only initializes a keyboard.
   });
 
   client2->async_start();

@@ -31,7 +31,7 @@ private:
 public:
   struct handlers final {
     std::function<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed{};
-    std::function<void(pqrs::osx::xpc::peer_id)> report_queue_overflowed{};
+    std::function<void(pqrs::osx::xpc::peer_id, pqrs::osx::xpc::session_id)> report_queue_overflowed{};
   };
 
   // Keep the returned connection while dispatcher notifications are needed.
@@ -83,7 +83,7 @@ public:
   }
 
   // This method needs to be called in the dispatcher thread.
-  void create_client(pqrs::osx::xpc::peer_id peer_id) {
+  void create_client(pqrs::osx::xpc::peer_id peer_id, pqrs::osx::xpc::session_id session) {
     if (!dispatcher_thread()) {
       throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
     }
@@ -97,7 +97,7 @@ public:
       return;
     }
 
-    auto entry = std::make_unique<client_entry>();
+    auto entry = std::make_unique<client_entry>(session);
     client_entries_.emplace(peer_id, std::move(entry));
 
     logger::get_logger()->debug("{0} virtual_hid_device_service_clients_manager client is added (size: {1})",
@@ -228,6 +228,10 @@ private:
 
   class client_entry final {
   public:
+    explicit client_entry(pqrs::osx::xpc::session_id session) : session(session) {}
+
+    const pqrs::osx::xpc::session_id session;
+
     const virtual_device& keyboard() const { return keyboard_; }
     const virtual_device& pointing() const { return pointing_; }
 
@@ -336,8 +340,10 @@ private:
   void handle_report_queue_overflow(pqrs::osx::xpc::peer_id peer_id) {
     // Destroy both devices immediately. Keep the peer ID until XPC disconnects so
     // a queued version check cannot recreate devices on the outgoing connection.
-    client_entries_.at(peer_id).reset();
-    notify<&handlers::report_queue_overflowed>(peer_id);
+    auto& entry = client_entries_.at(peer_id);
+    const auto session = entry->session;
+    entry.reset();
+    notify<&handlers::report_queue_overflowed>(peer_id, session);
   }
 
   void check_status_changed(pqrs::osx::xpc::peer_id peer_id,

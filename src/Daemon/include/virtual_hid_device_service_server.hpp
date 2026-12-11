@@ -12,6 +12,7 @@
 #include <pqrs/signal_slot/scoped_connection.hpp>
 #include <span>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -50,6 +51,7 @@ private:
     server_connection_.reset();
     server_ = nullptr;
     virtual_hid_device_service_clients_manager_ = nullptr;
+    sessions_.clear();
     blocked_peers_.clear();
   }
 
@@ -66,23 +68,42 @@ private:
     }
   }
 
-  void handle_peer_closed(xpc::peer_id peer_id) {
-    blocked_peers_.erase(peer_id);
-    virtual_hid_device_service_clients_manager_->erase_client(peer_id);
+  [[nodiscard]] bool is_current_session(const xpc::peer_context& peer) const {
+    const auto session = sessions_.find(peer.id);
+    return session != sessions_.end() && session->second == peer.session;
+  }
+
+  void handle_session_ended(const xpc::peer_context& peer, const std::error_code& error) {
+    if (!is_current_session(peer)) {
+      return;
+    }
+
+    sessions_.erase(peer.id);
+    if (!blocked_peers_.erase(peer.id)) {
+      logger::get_logger()->debug("peer_id:{0} XPC session ended: {1}", peer.id, error.message());
+    }
+    virtual_hid_device_service_clients_manager_->erase_client(peer.id);
   }
 
   void create_server() {
     virtual_hid_device_service_clients_manager_ = std::make_unique<virtual_hid_device_service_clients_manager>(weak_dispatcher_);
     clients_manager_connection_ = virtual_hid_device_service_clients_manager_->connect({
         .status_changed = [this](auto peer_id, const auto& status) {
-          if (!blocked_peers_.contains(peer_id) &&
-              !server_->async_send(peer_id, std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)))) {
-            handle_rejected_submission(peer_id, "status notification");
+          if (auto session = sessions_.find(peer_id); session != sessions_.end() && !blocked_peers_.contains(peer_id)) {
+            const auto result = server_->async_send(peer_id,
+                                                    std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)),
+                                                    session->second);
+            if (result == xpc::submission_result::retryable ||
+                result == xpc::submission_result::session_mismatch) {
+              handle_rejected_submission(peer_id, "status notification");
+            } else if (result == xpc::submission_result::permanent_failure) {
+              logger::get_logger()->warn("peer_id:{0} XPC permanently rejected a status notification", peer_id);
+            }
           }
         },
-        .report_queue_overflowed = [this](auto peer_id) {
+        .report_queue_overflowed = [this](auto peer_id, auto session) {
           logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
-          server_->async_cancel_peer(peer_id);
+          server_->async_cancel_peer(peer_id, session);
         },
     });
 
@@ -123,34 +144,36 @@ private:
               break;
           }
         },
-        .peer_ready = [this](const auto& peer) {
+        .session_started = [this](const auto& peer) {
+          sessions_.insert_or_assign(peer.id, peer.session);
+          blocked_peers_.erase(peer.id);
           if (!is_allowed_peer(peer)) {
-            server_->async_cancel_peer(peer.id);
+            server_->async_cancel_peer(peer.id, peer.session);
           }
         },
-        .peer_interrupted = [this](const auto& peer) {
-          handle_peer_closed(peer.id);
+        .session_ended = [this](const auto& peer, const auto& error) {
+          handle_session_ended(peer, error);
         },
-        .peer_invalidated = [this](const auto& peer, const auto&) {
-          handle_peer_closed(peer.id);
+        .peer_setup_failed = [](const auto& peer, const auto& error) {
+          logger::get_logger()->debug("peer_id:{0} XPC peer setup failed: {1}", peer.id, error.message());
         },
         // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
         .message_received = [this](const auto& peer, const auto& buffer) {
-          if (is_allowed_peer(peer) && !blocked_peers_.contains(peer.id) &&
+          if (is_current_session(peer) && is_allowed_peer(peer) && !blocked_peers_.contains(peer.id) &&
               virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
             handle_report(peer.id, *buffer);
           }
         },
         .request_received = [this](const auto& context, const auto& buffer) {
           const auto peer_id = context.peer.id;
-          if (!is_allowed_peer(context.peer) || blocked_peers_.contains(peer_id)) {
+          if (!is_current_session(context.peer) || !is_allowed_peer(context.peer) || blocked_peers_.contains(peer_id)) {
             return;
           }
 
           // Processing a request can also submit a status notification.
-          auto reply = handle_peer_request(peer_id, *buffer);
+          auto reply = handle_peer_request(context.peer, *buffer);
           if (!blocked_peers_.contains(peer_id) &&
-              !server_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(std::move(reply)))) {
+              server_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(std::move(reply))) != xpc::submission_result::accepted) {
             handle_rejected_submission(peer_id, "reply");
           }
         },
@@ -159,12 +182,13 @@ private:
     server_->async_start();
   }
 
-  std::vector<uint8_t> handle_peer_request(xpc::peer_id peer_id, std::span<const uint8_t> buffer) {
+  std::vector<uint8_t> handle_peer_request(const xpc::peer_context& peer, std::span<const uint8_t> buffer) {
     using namespace virtual_hid_device_protocol;
+    const auto peer_id = peer.id;
     if (!buffer.empty() && buffer.front() == std::to_underlying(command::check_version)) {
       const auto peer_version = read_version(buffer);
       if (peer_version == version) {
-        virtual_hid_device_service_clients_manager_->create_client(peer_id);
+        virtual_hid_device_service_clients_manager_->create_client(peer_id, peer.session);
       } else if (virtual_hid_device_service_clients_manager_->has_client(peer_id)) {
         virtual_hid_device_service_clients_manager_->erase_client(peer_id);
       }
@@ -288,5 +312,6 @@ private:
   std::unique_ptr<xpc::listener> server_;
   pqrs::signal_slot::scoped_connection server_connection_;
   pqrs::signal_slot::scoped_connection clients_manager_connection_;
+  std::unordered_map<xpc::peer_id, xpc::session_id> sessions_;
   std::unordered_set<xpc::peer_id> blocked_peers_;
 };

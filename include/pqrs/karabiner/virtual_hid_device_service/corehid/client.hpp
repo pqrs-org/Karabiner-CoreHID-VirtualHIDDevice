@@ -102,8 +102,6 @@ public:
   void async_stop() {
     enqueue_to_dispatcher([this] {
       ++transport_generation_;
-      checking_peer_id_.reset();
-      peer_id_.reset();
       reset_transport();
 
       clear_state();
@@ -228,6 +226,9 @@ private:
 
   // This method is executed in the dispatcher thread.
   void reset_transport() {
+    checking_session_.reset();
+    peer_.reset();
+    submission_rejected_ = false;
     client_connection_.reset();
     client_ = nullptr;
   }
@@ -250,9 +251,9 @@ private:
 
     client_connection_ = client_->connect({
         .client_recovery_required = [this, generation](const auto& recovery) {
-          checking_peer_id_.reset();
-          if (peer_id_) {
-            handle_peer_closed(generation, *peer_id_);
+          checking_session_.reset();
+          if (peer_) {
+            handle_session_ended(generation, peer_->session);
           }
           enqueue_transport_callback(generation, [this, error = recovery.error] {
             notify<&handlers::connect_failed>(error);
@@ -278,106 +279,114 @@ private:
             notify<&handlers::connect_failed>(error);
           });
         },
-        .peer_ready = [this, generation](const auto& peer) {
+        .session_started = [this, generation](const auto& peer) {
           if (!peer.identity || peer.identity->get_euid() != 0) {
-            client_->async_cancel_peer(peer.id);
+            client_->async_cancel_peer(peer.id, peer.session);
             enqueue_transport_callback(generation, [this] {
               notify<&handlers::warning_reported>("The XPC service is not running as root.");
             });
             return;
           }
 
-          check_peer_version(generation, peer.id);
+          check_peer_version(generation, peer);
         },
-        .peer_interrupted = [this, generation](const auto& peer) {
-          handle_peer_closed(generation, peer.id);
-        },
-        .peer_invalidated = [this, generation](const auto& peer, const auto& error) {
-          if (checking_peer_id_ == peer.id && error == xpc::make_error_code(xpc::errc::send_queue_full)) {
-            // Invalidation can reach the dispatcher before the version request's completion.
-            enqueue_transport_callback(generation, [this, error] {
-              notify<&handlers::connect_failed>(error);
-            });
-          }
-          handle_peer_error(generation, peer.id, error);
+        .session_ended = [this, generation](const auto& peer, const auto& error) {
+          handle_session_ended(generation, peer.session, error);
         },
         .message_received = [this, generation](const auto& peer, const auto& buffer) {
-          if (peer_id_ == peer.id) {
-            enqueue_transport_callback(generation, [this, peer_id = peer.id, buffer] {
-              if (peer_id_ == peer_id) {
+          if (peer_ && peer_->session == peer.session) {
+            enqueue_transport_callback(generation, [this, session = peer.session, buffer] {
+              if (peer_ && peer_->session == session) {
                 handle_message(*buffer);
               }
             });
           }
         },
-    });
-  }
-
-  void check_peer_version(uint64_t generation, xpc::peer_id peer_id) {
-    checking_peer_id_ = peer_id;
-    client_->async_request({
-        .id = peer_id,
-        .data = std::make_shared<const std::vector<uint8_t>>(protocol::make_version_message()),
-        .completion = [this, generation, peer_id](auto result) {
-          if (generation != transport_generation_ || checking_peer_id_ != peer_id) {
+        .request_received = [this](const auto& context, const auto&) {
+          if ((!peer_ || peer_->session != context.peer.session) && checking_session_ != context.peer.session) {
             return;
           }
-          checking_peer_id_.reset();
-
-          if (!result) {
-            enqueue_transport_callback(generation, [this, error = result.error()] {
-              notify<&handlers::connect_failed>(error);
-            });
-            return;
-          }
-
-          const auto daemon_version = protocol::read_version(**result);
-          if (daemon_version != protocol::version) {
-            enqueue_transport_callback(generation, [this, daemon_version] {
-              const auto is_attached = make_attachment_check();
-              notify<&handlers::warning_reported>(daemon_version
-                                                      ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
-                                                            ", daemon " + std::to_string(*daemon_version)
-                                                      : "The daemon did not return a valid XPC protocol version.");
-              if (is_attached()) {
-                notify<&handlers::connect_failed>(std::make_error_code(std::errc::protocol_not_supported));
-              }
-            });
-            return;
-          }
-
-          peer_id_ = peer_id;
-          enqueue_transport_callback(generation, [this, peer_id] {
-            if (peer_id_ == peer_id) {
-              const auto is_attached = make_attachment_check();
-              notify<&handlers::connected>();
-              if (is_attached()) {
-                handle_status({false, false});
-              }
-            }
-          });
+          // A rejection during disconnect is covered by the session end.
+          static_cast<void>(client_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(protocol::encode_acknowledgment(false))));
         },
     });
   }
 
-  void handle_peer_error(uint64_t generation, xpc::peer_id peer_id, const std::error_code& error) {
-    if (peer_id_ == peer_id) {
-      enqueue_transport_callback(generation, [this, error] {
-        notify<&handlers::error_occurred>(error);
+  void check_peer_version(uint64_t generation, const xpc::peer_context& peer) {
+    checking_session_ = peer.session;
+    const auto submission = client_->async_request_with_context(
+        {
+            .id = peer.id,
+            .data = std::make_shared<const std::vector<uint8_t>>(protocol::make_version_message()),
+            .completion = [this, generation, peer](auto result, auto context) {
+              // The lifecycle notification reports failures that end the session.
+              if (generation != transport_generation_ || checking_session_ != peer.session || context.ended_session) {
+                return;
+              }
+              checking_session_.reset();
+
+              if (!result) {
+                enqueue_transport_callback(generation, [this, error = result.error()] {
+                  notify<&handlers::connect_failed>(error);
+                });
+                return;
+              }
+
+              const auto daemon_version = protocol::read_version(**result);
+              if (daemon_version != protocol::version) {
+                enqueue_transport_callback(generation, [this, daemon_version] {
+                  const auto is_attached = make_attachment_check();
+                  notify<&handlers::warning_reported>(daemon_version
+                                                          ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
+                                                                ", daemon " + std::to_string(*daemon_version)
+                                                          : "The daemon did not return a valid XPC protocol version.");
+                  if (is_attached()) {
+                    notify<&handlers::connect_failed>(std::make_error_code(std::errc::protocol_not_supported));
+                  }
+                });
+                return;
+              }
+
+              peer_ = peer;
+              enqueue_transport_callback(generation, [this, session = peer.session] {
+                if (peer_ && peer_->session == session) {
+                  const auto is_attached = make_attachment_check();
+                  notify<&handlers::connected>();
+                  if (is_attached()) {
+                    handle_status({false, false});
+                  }
+                }
+              });
+            },
+        },
+        peer.session);
+    // A rejected submission can race the session end notification.
+    if (submission == xpc::submission_result::permanent_failure) {
+      checking_session_.reset();
+      enqueue_transport_callback(generation, [this, error = submission_error(submission)] {
+        notify<&handlers::connect_failed>(error);
       });
     }
-    handle_peer_closed(generation, peer_id);
   }
 
-  void handle_peer_closed(uint64_t generation, xpc::peer_id peer_id) {
-    if (checking_peer_id_ == peer_id) {
-      checking_peer_id_.reset();
+  void handle_session_ended(uint64_t generation, xpc::session_id session, const std::error_code& error = {}) {
+    if (checking_session_ == session) {
+      checking_session_.reset();
+      enqueue_transport_callback(generation, [this, error] {
+        notify<&handlers::connect_failed>(error);
+      });
     }
-    if (peer_id_ == peer_id) {
-      peer_id_.reset();
-      enqueue_transport_callback(generation, [this] {
+    if (peer_ && peer_->session == session) {
+      peer_.reset();
+      submission_rejected_ = false;
+      enqueue_transport_callback(generation, [this, error] {
         const auto is_attached = make_attachment_check();
-        notify<&handlers::closed>();
+        if (error && error != xpc::make_error_code(xpc::errc::connection_interrupted)) {
+          notify<&handlers::error_occurred>(error);
+        }
+        if (is_attached()) {
+          notify<&handlers::closed>();
+        }
         if (is_attached()) {
           clear_state();
         }
@@ -428,11 +437,33 @@ private:
   void async_send_report(pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> request_buffer) {
     enqueue_to_dispatcher([this, request_buffer] {
       // Input reports describe transient state and must not be replayed after reconnection.
-      if (client_ && peer_id_ && !client_->async_send(*peer_id_, request_buffer)) {
-        // Reports fit an empty XPC queue. Congestion invalidates this peer and XPC reconnects.
-        handle_peer_error(transport_generation_, *peer_id_, xpc::make_error_code(xpc::errc::send_queue_full));
+      if (client_ && peer_ && !submission_rejected_) {
+        handle_submission(client_->async_send(peer_->id, request_buffer, peer_->session));
       }
     });
+  }
+
+  static std::error_code submission_error(xpc::submission_result submission) {
+    return submission == xpc::submission_result::retryable
+               ? std::make_error_code(std::errc::resource_unavailable_try_again)
+               : std::make_error_code(std::errc::operation_canceled);
+  }
+
+  void handle_submission(xpc::submission_result submission) {
+    switch (submission) {
+      case xpc::submission_result::accepted:
+        break;
+      case xpc::submission_result::retryable:
+      case xpc::submission_result::session_mismatch:
+        // Operations for this session stop until session_started reports the next session.
+        submission_rejected_ = true;
+        break;
+      case xpc::submission_result::permanent_failure:
+        enqueue_transport_callback(transport_generation_, [this, error = submission_error(submission)] {
+          notify<&handlers::error_occurred>(error);
+        });
+        break;
+    }
   }
 
   // Send from the dispatcher thread to preserve the order of client operations.
@@ -440,37 +471,43 @@ private:
     if (!client_) {
       return;
     }
-    if (!peer_id_) {
+    if (!peer_) {
       enqueue_transport_callback(transport_generation_, [this] {
         notify<&handlers::error_occurred>(xpc::make_error_code(xpc::errc::not_ready));
       });
       return;
     }
 
-    const auto peer_id = *peer_id_;
-    client_->async_request({
-        .id = peer_id,
-        .data = std::make_shared<const std::vector<uint8_t>>(std::move(request)),
-        .completion = [this, generation = transport_generation_, peer_id](auto result) {
-          if (generation != transport_generation_ || peer_id_ != peer_id ||
-              (result && protocol::is_accepted(**result))) {
-            return;
-          }
+    if (submission_rejected_) {
+      return;
+    }
 
-          const auto error = result ? std::make_error_code(std::errc::protocol_error) : result.error();
-          if (error == xpc::make_error_code(xpc::errc::send_queue_full)) {
-            handle_peer_error(generation, peer_id, error);
-            return;
-          }
+    const auto peer = *peer_;
+    const auto submission = client_->async_request_with_context(
+        {
+            .id = peer.id,
+            .data = std::make_shared<const std::vector<uint8_t>>(std::move(request)),
+            .completion = [this, generation = transport_generation_, session = peer.session](auto result, auto context) {
+              if (generation != transport_generation_ || !peer_ || peer_->session != session || context.ended_session ||
+                  (result && protocol::is_accepted(**result))) {
+                return;
+              }
 
-          // Let callers retry initialization after either a transport error or a rejected request.
-          last_virtual_hid_keyboard_parameters_.reset();
-          last_virtual_hid_pointing_parameters_.reset();
-          enqueue_transport_callback(generation, [this, error] {
-            notify<&handlers::error_occurred>(error);
-          });
+              const auto error = result ? std::make_error_code(std::errc::protocol_error) : result.error();
+              // Let callers retry initialization after either a transport error or a rejected request.
+              last_virtual_hid_keyboard_parameters_.reset();
+              last_virtual_hid_pointing_parameters_.reset();
+              enqueue_transport_callback(generation, [this, error] {
+                notify<&handlers::error_occurred>(error);
+              });
+            },
         },
-    });
+        peer.session);
+    if (submission == xpc::submission_result::permanent_failure) {
+      last_virtual_hid_keyboard_parameters_.reset();
+      last_virtual_hid_pointing_parameters_.reset();
+    }
+    handle_submission(submission);
   }
 
   template <typename T>
@@ -488,8 +525,9 @@ private:
   std::unique_ptr<xpc::client> client_;
   signal_slot::scoped_connection client_connection_;
   uint64_t transport_generation_{0};
-  std::optional<xpc::peer_id> checking_peer_id_;
-  std::optional<xpc::peer_id> peer_id_;
+  std::optional<xpc::session_id> checking_session_;
+  std::optional<xpc::peer_context> peer_;
+  bool submission_rejected_{false};
 
   std::optional<bool> last_virtual_hid_keyboard_ready_;
   std::optional<bool> last_virtual_hid_pointing_ready_;
