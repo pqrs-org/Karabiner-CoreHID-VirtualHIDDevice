@@ -1,2 +1,3 @@
 /build
-/*.xcodeproj
+/*.xcodeproj/*
+!/*.xcodeproj/project.xcproj

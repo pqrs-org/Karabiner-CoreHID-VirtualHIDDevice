@@ -27,11 +27,14 @@ clean-launch-services-database:
 check-staple:
 	@bash scripts/distribution.sh check-staple "$(DIST_ZIP)"
 
-.PHONY: format clang-format swift-format shell-format ruff-format prettier-format
+.PHONY: format clang-format swift-format shell-format ruff-format prettier-format xcode-project-format
 
 .PHONY: format
-format: clang-format swift-format shell-format ruff-format prettier-format
+format: clang-format swift-format shell-format ruff-format prettier-format xcode-project-format
 	clang-format -i -- vendor/pqrs-vendor-lock.json
+
+xcode-project-format:
+	find src examples tests -name build -prune -o -type f -name '*.xcproj' -print0 | xargs -0 -n 1 sh -c 'xcrun xcprojformatter --update "$$(dirname "$$0")"'
 
 clang-format:
 	git ls-files -z -- $(CLANG_FORMAT_FILES) | xargs -0 clang-format -i

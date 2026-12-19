@@ -2,11 +2,9 @@ DAEMON_NAME = Karabiner-CoreHID-VirtualHIDDevice-Daemon
 
 all:
 	bash ../../scripts/update_version.sh
-	xcodegen generate
-	xcodebuild -project "$(DAEMON_NAME).xcodeproj" -configuration Release -alltargets SYMROOT="$(CURDIR)/build"
+	xcodebuild -project "$(DAEMON_NAME).xcodeproj" -configuration Release -alltargets SYMROOT="$(CURDIR)/build" $(XCODEBUILD_FLAGS)
 
 clean:
-	rm -rf *.xcodeproj
 	rm -rf build
 
 xcode:

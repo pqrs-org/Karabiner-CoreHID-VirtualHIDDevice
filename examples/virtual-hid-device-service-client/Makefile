@@ -1,9 +1,7 @@
 all:
-	xcodegen generate
-	xcodebuild -configuration Release -alltargets SYMROOT="$(CURDIR)/build"
+	xcodebuild -project virtual-hid-device-service-client.xcodeproj -configuration Release -alltargets SYMROOT="$(CURDIR)/build" $(XCODEBUILD_FLAGS)
 
 clean:
-	rm -rf virtual-hid-device-service-client.xcodeproj
 	rm -rf build
 
 run:

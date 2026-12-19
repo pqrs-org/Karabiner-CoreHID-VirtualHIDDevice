@@ -18,9 +18,13 @@ all: prepare-daemon
 	bash ../../scripts/update_version.sh
 	rm -rf build/launchd "$(BUILT_APP)"
 	bash ../../scripts/render_launchd_plists.sh "$(CURDIR)/build/launchd" "$(INSTALLED_APP)/Contents/Helpers"
-	xcodegen generate
-	xcodebuild -project "$(APP_NAME).xcodeproj" -configuration Release -alltargets SYMROOT="$(CURDIR)/build"
+	xcodebuild -project "$(APP_NAME).xcodeproj" -configuration Release -alltargets SYMROOT="$(CURDIR)/build" $(XCODEBUILD_FLAGS)
+	mkdir -p "$(BUILT_APP)/Contents/Library/LaunchDaemons"
+	ditto "build/launchd/LaunchDaemons/org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-Daemon.plist" "$(BUILT_APP)/Contents/Library/LaunchDaemons/org.pqrs.Karabiner-CoreHID-VirtualHIDDevice-Daemon.plist"
+	SRCROOT="$(CURDIR)" TARGET_BUILD_DIR="$(CURDIR)/build/Release" CONTENTS_FOLDER_PATH="$(APP_NAME).app/Contents" bash scripts/embed-daemon.sh
+ifneq ($(SKIP_CODESIGN),1)
 	$(MAKE) codesign
+endif
 
 prepare-daemon:
 	rm -rf build/daemon
@@ -51,7 +55,6 @@ uninstall:
 	@$(uninstall_app)
 
 clean:
-	rm -rf *.xcodeproj
 	rm -rf build
 
 xcode:

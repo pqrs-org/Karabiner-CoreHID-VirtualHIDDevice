@@ -61,9 +61,8 @@ make -C examples/SMAppServiceExample uninstall
 ### System requirements
 
 - macOS 26+
-- Xcode 26+
+- Xcode 27.2+
 - Command Line Tools for Xcode
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
 ### Prepare for Developer ID signing
 
