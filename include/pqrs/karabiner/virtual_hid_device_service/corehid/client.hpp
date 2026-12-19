@@ -32,8 +32,6 @@ namespace pqrs::karabiner::virtual_hid_device_service::corehid {
 namespace xpc = pqrs::osx::xpc;
 class client final : public dispatcher::dispatcher_client {
 private:
-  friend struct client_test_access;
-
   // Keep the guard first so member initialization failures also detach.
   pqrs::dispatcher::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 

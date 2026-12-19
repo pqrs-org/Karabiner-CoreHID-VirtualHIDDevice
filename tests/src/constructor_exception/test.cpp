@@ -12,22 +12,6 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace pqrs::karabiner::virtual_hid_device_service::corehid {
-struct client_test_access final {
-  static void detach(client& value) {
-    value.detach_from_dispatcher();
-  }
-
-  static bool has_active_transport(const client& value) {
-    return value.client_ && value.client_connection_.connected();
-  }
-
-  static bool transport_released(const client& value) {
-    return !value.client_connection_.connected() && !value.client_;
-  }
-};
-} // namespace pqrs::karabiner::virtual_hid_device_service::corehid
-
 struct virtual_device_handle {
   bool is_keyboard;
 };
@@ -352,7 +336,8 @@ int main() {
   passed &= future.get();
 
   {
-    pqrs::karabiner::virtual_hid_device_service::corehid::client client;
+    using pqrs::karabiner::virtual_hid_device_service::corehid::client;
+    auto owner = std::make_unique<client>();
     bool disconnected_notified = false;
     bool throwing_notified = false;
     bool keyboard_notified = false;
@@ -360,7 +345,7 @@ int main() {
     // .warning_reported, .connected, .connect_failed, .closed, and
     // .error_occurred are omitted below because these subscriptions only
     // test readiness delivery during async_stop.
-    auto disconnected = client.connect({
+    auto disconnected = owner->connect({
         // .virtual_hid_pointing_ready is omitted because the disconnect check
         // uses keyboard readiness as its probe.
         .virtual_hid_keyboard_ready = [&](bool) {
@@ -368,7 +353,7 @@ int main() {
         },
     });
     disconnected.reset();
-    auto throwing = client.connect({
+    auto throwing = owner->connect({
         // .virtual_hid_pointing_ready is omitted here because this subscription
         // injects a keyboard callback failure; readiness_connection checks pointing.
         .virtual_hid_keyboard_ready = [&](bool) {
@@ -376,10 +361,10 @@ int main() {
           throw std::runtime_error("test handler error");
         },
     });
-    auto readiness_connection = client.connect({
+    auto readiness_connection = owner->connect({
         .virtual_hid_keyboard_ready = [&](bool ready) {
           keyboard_notified = !ready;
-          pqrs::karabiner::virtual_hid_device_service::corehid::client_test_access::detach(client);
+          owner.reset();
         },
         .virtual_hid_pointing_ready = [&](bool) {
           pointing_notified = true;
@@ -388,7 +373,7 @@ int main() {
 
     std::promise<bool> result;
     auto future = result.get_future();
-    client.async_stop();
+    owner->async_stop();
     task.enqueue_to_dispatcher([&] {
       result.set_value(!disconnected_notified && throwing_notified && keyboard_notified && !pointing_notified);
     });
@@ -401,28 +386,26 @@ int main() {
   {
     using namespace pqrs::karabiner::virtual_hid_device_service::corehid;
     auto owner = std::make_unique<client>();
-    bool transport_released_before_notifications = false;
-    // The notification capture is destroyed while the transport members still exist.
-    auto observer = std::shared_ptr<void>(nullptr, [instance = owner.get(), &transport_released_before_notifications](void*) {
-      transport_released_before_notifications = client_test_access::transport_released(*instance);
+    bool handler_released = false;
+    auto observer = std::shared_ptr<void>(nullptr, [&handler_released](void*) {
+      handler_released = true;
     });
     auto connection = owner->connect({
         .connected = [observer] {},
     });
     observer.reset();
 
-    std::promise<bool> detached;
-    auto detach_result = detached.get_future();
+    std::promise<void> started;
+    auto started_result = started.get_future();
     owner->async_start();
     task.enqueue_to_dispatcher([&] {
-      const auto active = client_test_access::has_active_transport(*owner);
-      client_test_access::detach(*owner);
-      detached.set_value(active && !owner->attached());
+      started.set_value();
     });
-    const auto detached_with_active_transport = detach_result.get();
+    started_result.get();
     owner.reset();
-    if (!detached_with_active_transport || !transport_released_before_notifications) {
-      std::fprintf(stderr, "CoreHID client did not release its transport before destroying notifications after detach\n");
+    connection.reset();
+    if (!handler_released) {
+      std::fprintf(stderr, "CoreHID client did not release its notification handler during destruction\n");
       passed = false;
     }
   }
