@@ -18,13 +18,14 @@
 
 namespace xpc = pqrs::osx::xpc;
 
-class virtual_hid_device_service_server final : public pqrs::dispatcher::extra::dispatcher_client {
+class virtual_hid_device_service_server final : public pqrs::dispatcher::dispatcher_client {
 private:
   // Keep the guard first so member initialization failures also detach.
-  pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
+  pqrs::dispatcher::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  virtual_hid_device_service_server() {
+  virtual_hid_device_service_server()
+      : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {
     dispatcher_client_constructor_exception_guard_.initialize(
         [&] {
           create_server();
@@ -40,6 +41,8 @@ public:
     detach_from_dispatcher([this] {
       cleanup();
     });
+    // A prior detach skips the dispatcher cleanup.
+    cleanup();
 
     logger::get_logger()->debug("virtual_hid_device_service_server is terminated");
   }
@@ -107,7 +110,7 @@ private:
         },
     });
 
-    server_ = std::make_unique<xpc::listener>(
+    auto created_server = xpc::listener::make(
         weak_dispatcher_,
         xpc::listener_options({
             .common_parameters = {
@@ -117,6 +120,11 @@ private:
                 .service_name = pqrs::karabiner::virtual_hid_device_service::corehid::constants::get_mach_service_name(),
             },
         }));
+    if (!created_server) {
+      logger::get_logger()->error("virtual_hid_device_service_server: invalid XPC listener options");
+      return;
+    }
+    server_ = std::move(*created_server);
 
     server_connection_ = server_->connect({
         .listener_started = [] {
@@ -310,8 +318,8 @@ private:
 
   std::unique_ptr<virtual_hid_device_service_clients_manager> virtual_hid_device_service_clients_manager_;
   std::unique_ptr<xpc::listener> server_;
-  pqrs::signal_slot::scoped_connection server_connection_;
-  pqrs::signal_slot::scoped_connection clients_manager_connection_;
   std::unordered_map<xpc::peer_id, xpc::session_id> sessions_;
   std::unordered_set<xpc::peer_id> blocked_peers_;
+  pqrs::signal_slot::scoped_connection server_connection_;
+  pqrs::signal_slot::scoped_connection clients_manager_connection_;
 };

@@ -30,10 +30,12 @@
 
 namespace pqrs::karabiner::virtual_hid_device_service::corehid {
 namespace xpc = pqrs::osx::xpc;
-class client final : public dispatcher::extra::dispatcher_client {
+class client final : public dispatcher::dispatcher_client {
 private:
+  friend struct client_test_access;
+
   // Keep the guard first so member initialization failures also detach.
-  pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
+  pqrs::dispatcher::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
   struct handlers final {
@@ -75,7 +77,7 @@ public:
   // Methods
 
   client()
-      : dispatcher_client() {
+      : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
@@ -83,6 +85,8 @@ public:
     detach_from_dispatcher([this] {
       reset_transport();
     });
+    // A prior detach skips the dispatcher cleanup.
+    reset_transport();
   }
 
   void async_start() {
@@ -224,18 +228,19 @@ private:
     notify_readiness(false, false);
   }
 
-  // This method is executed in the dispatcher thread.
-  void reset_transport() {
+  // Run on the dispatcher or after detaching this client.
+  void reset_transport() noexcept {
+    client_connection_.reset();
+    // Transport destruction also waits for its in-flight request completions.
+    client_.reset();
     checking_session_.reset();
     peer_.reset();
     submission_rejected_ = false;
-    client_connection_.reset();
-    client_ = nullptr;
   }
 
   // This method is executed in the dispatcher thread.
   void create_client() {
-    client_ = std::make_unique<xpc::client>(
+    auto created_client = xpc::client::make(
         weak_dispatcher_,
         xpc::client_options({
             .common_parameters = {
@@ -246,6 +251,10 @@ private:
                 .privileged = true,
             },
         }));
+    if (!created_client) {
+      return;
+    }
+    client_ = std::move(*created_client);
 
     const auto generation = ++transport_generation_;
 
@@ -269,7 +278,9 @@ private:
                 reset_transport();
                 if (action != xpc::client_recovery_action::correct_configuration) {
                   create_client();
-                  client_->async_start();
+                  if (client_) {
+                    client_->async_start();
+                  }
                 }
               },
               when_now() + std::chrono::seconds(1));
@@ -520,10 +531,10 @@ private:
     return buffer;
   }
 
-  signal_slot::signal<void(const notification&)> notifications_;
-  const std::shared_ptr<const void> lifetime_{std::make_shared<const bool>(true)};
   std::unique_ptr<xpc::client> client_;
   signal_slot::scoped_connection client_connection_;
+  signal_slot::signal<void(const notification&)> notifications_;
+  const std::shared_ptr<const void> lifetime_{std::make_shared<const bool>(true)};
   uint64_t transport_generation_{0};
   std::optional<xpc::session_id> checking_session_;
   std::optional<xpc::peer_context> peer_;

@@ -18,8 +18,6 @@ targets:
         - ../../include
       HEADER_SEARCH_PATHS:
         - include
-      OTHER_LDFLAGS:
-        - ../../vendor/vendor/src/spdlog-build/build/Release/libspdlog.a
     type: application
     platform: macOS
     deploymentTarget: 15.0
@@ -30,7 +28,6 @@ targets:
         compilerFlags:
           - -Wall
           - -Werror
-          - -DSPDLOG_COMPILED_LIB
           - '-std=c++23'
       - path: ../../vendor/vendor/src/pqrs/osx/autorelease_pool/PQRSOSXAutoreleasePoolImpl.m
         compilerFlags:

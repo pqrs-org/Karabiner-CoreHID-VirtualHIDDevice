@@ -4,12 +4,29 @@
 #include <cstdlib>
 #include <future>
 #include <limits>
+#include <memory>
 #include <new>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/client.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+
+namespace pqrs::karabiner::virtual_hid_device_service::corehid {
+struct client_test_access final {
+  static void detach(client& value) {
+    value.detach_from_dispatcher();
+  }
+
+  static bool has_active_transport(const client& value) {
+    return value.client_ && value.client_connection_.connected();
+  }
+
+  static bool transport_released(const client& value) {
+    return !value.client_connection_.connected() && !value.client_;
+  }
+};
+} // namespace pqrs::karabiner::virtual_hid_device_service::corehid
 
 struct virtual_device_handle {
   bool is_keyboard;
@@ -204,7 +221,11 @@ int main() {
   // Construct and destroy entries within one dispatcher task.
   std::promise<bool> result;
   auto future = result.get_future();
-  pqrs::dispatcher::extra::dispatcher_client task(dispatcher);
+  struct test_dispatcher_client final : pqrs::dispatcher::dispatcher_client {
+    explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
+        : dispatcher_client(std::move(dispatcher)) {}
+    using dispatcher_client::detach_from_dispatcher;
+  } task(dispatcher);
   task.enqueue_to_dispatcher([&] {
     auto ok = check_constructor("client_entry", [&] {
       auto manager = std::make_unique<virtual_hid_device_service_clients_manager>(dispatcher);
@@ -358,7 +379,7 @@ int main() {
     auto readiness_connection = client.connect({
         .virtual_hid_keyboard_ready = [&](bool ready) {
           keyboard_notified = !ready;
-          client.detach_from_dispatcher();
+          pqrs::karabiner::virtual_hid_device_service::corehid::client_test_access::detach(client);
         },
         .virtual_hid_pointing_ready = [&](bool) {
           pointing_notified = true;
@@ -373,6 +394,35 @@ int main() {
     });
     if (!future.get()) {
       std::fprintf(stderr, "Client readiness subscription checks failed\n");
+      passed = false;
+    }
+  }
+
+  {
+    using namespace pqrs::karabiner::virtual_hid_device_service::corehid;
+    auto owner = std::make_unique<client>();
+    bool transport_released_before_notifications = false;
+    // The notification capture is destroyed while the transport members still exist.
+    auto observer = std::shared_ptr<void>(nullptr, [instance = owner.get(), &transport_released_before_notifications](void*) {
+      transport_released_before_notifications = client_test_access::transport_released(*instance);
+    });
+    auto connection = owner->connect({
+        .connected = [observer] {},
+    });
+    observer.reset();
+
+    std::promise<bool> detached;
+    auto detach_result = detached.get_future();
+    owner->async_start();
+    task.enqueue_to_dispatcher([&] {
+      const auto active = client_test_access::has_active_transport(*owner);
+      client_test_access::detach(*owner);
+      detached.set_value(active && !owner->attached());
+    });
+    const auto detached_with_active_transport = detach_result.get();
+    owner.reset();
+    if (!detached_with_active_transport || !transport_released_before_notifications) {
+      std::fprintf(stderr, "CoreHID client did not release its transport before destroying notifications after detach\n");
       passed = false;
     }
   }
