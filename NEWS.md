@@ -1,5 +1,15 @@
 # Changelog
 
+## Karabiner-CoreHID-VirtualHIDDevice 2.2.0
+
+- 📅 Release date
+    - Dec 25, 2026
+- ⚡️ Improvements
+    - Improved client and daemon connection handling and shutdown reliability.
+    - Updated dependent vendor code:
+        - pqrs::dispatcher v4.2.0
+        - pqrs::osx::xpc v13.0.0
+
 ## Karabiner-CoreHID-VirtualHIDDevice 2.1.0
 
 - 📅 Release date
