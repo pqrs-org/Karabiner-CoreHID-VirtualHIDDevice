@@ -23,6 +23,7 @@ enum class errc {
   unexpected_exception,
   send_queue_full,
   receive_queue_full,
+  handshake_timeout,
 };
 
 inline std::error_code make_error_code(errc value) noexcept {
@@ -60,15 +61,19 @@ inline std::error_code make_error_code(errc value) noexcept {
           return "XPC send submission queue is full";
         case errc::receive_queue_full:
           return "XPC receive delivery queue is full";
+        case errc::handshake_timeout:
+          return "XPC initial handshake timed out";
       }
       return "Unknown XPC error";
     }
   };
 
-  static category instance;
+  // Error codes can be created or inspected by global destructors. Keep the
+  // category alive for the process lifetime; error_code only stores a reference.
+  static auto* const instance = new category;
   return {
       static_cast<int>(value),
-      instance,
+      *instance,
   };
 }
 

@@ -15,10 +15,12 @@
 #include "../reply_token.hpp"
 #include "../request_context.hpp"
 #include "../types.hpp"
+#include "async_operations.hpp"
 #include "send_submission_queue.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <expected>
@@ -106,8 +108,6 @@ class transport : public pqrs::dispatcher::dispatcher_client {
   // before its cleanup block runs on that queue.
   enum class lifecycle_state {
     active,
-    stopping,
-    stopped,
     recovery_required,
     failure_pending,
     failed,
@@ -122,8 +122,7 @@ public:
   // are skipped. Keep the connection alive while its handlers are needed.
   // Reset it and destroy or recreate the transport outside signal delivery.
   // If a handler throws, the remaining subscribers still receive that notification.
-  // During explicit stop, exceptions are logged so cleanup can finish. In normal
-  // operation, the first exception triggers recovery.
+  // The first exception triggers recovery after notifying the remaining subscribers.
   // session_started reports a peer ready for application messages.
   // session_ended reports the end of an established session. Use context.session
   // to correlate these notifications and failures of pending requests.
@@ -142,7 +141,8 @@ public:
 
 private:
   transport(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
-            const Options& options)
+            const Options& options,
+            handlers callbacks = {})
       : dispatcher_client(dispatcher),
         options_(options) {
     static_assert(std::is_same_v<Options,
@@ -151,78 +151,76 @@ private:
                                  client_options>);
 
     constructor_guard_.initialize([&] {
+      initial_subscription_ = connect(std::move(callbacks));
       queue_ = dispatch_queue_create("org.pqrs.xpc.transport",
                                      DISPATCH_QUEUE_SERIAL);
+      dispatch_queue_set_specific(queue_, &queue_key_, this, nullptr);
+      tick_timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue_);
+      auto lifetime = operations_->make_token();
+      dispatch_source_set_event_handler(tick_timer_, ^{
+        static_cast<void>(lifetime);
+        tick();
+      });
+      dispatch_source_set_cancel_handler(tick_timer_, ^{
+        static_cast<void>(lifetime);
+      });
+      dispatch_activate(tick_timer_);
     });
   }
 
   transport(const transport&) = delete;
 
 public:
+  // Detach callbacks, then wait for connection cancellation, replies, and the timer
+  // to release their asynchronous work. The transport queue must remain free.
   ~transport() override {
+    if (dispatch_get_specific(&queue_key_) == this) {
+      std::abort();
+    }
     detach_from_dispatcher();
 
     dispatch_sync(
         queue_,
         ^{
           *alive_ = false;
+          dispatch_source_cancel(tick_timer_);
+          dispatch_release(tick_timer_);
+          tick_timer_ = nullptr;
           if constexpr (is_listener()) {
             role_storage_.listener.cancel();
           }
           clear_peers();
         });
 
+    operations_->wait();
+    // Finish the last cancellation callback before releasing the queue and members.
+    dispatch_sync(queue_, ^{});
     dispatch_release(queue_);
   }
 
-  void async_start() {
+private:
+  // Called once by the factory, after construction and handler installation.
+  void start_transport() {
     dispatch_async(
         queue_,
         ^{
-          if (started_ || !is_active()) {
+          if (!is_active()) {
             return;
           }
 
-          started_ = true;
-
           run_guarded([&] {
-            start();
+            if constexpr (is_listener()) {
+              start_listener();
+            } else {
+              start_client();
+            }
           });
 
           tick();
         });
   }
 
-  // Permanently stop this instance and reject subsequent submissions. Completion
-  // runs on the dispatcher after session_ended for the announced sessions.
-  // Retain the instance, subscriptions, and running dispatcher until completion.
-  // Terminal failures use their recovery notifications.
-  void async_stop(std::function<void()> completion = {}) {
-    auto callback = completion ? std::make_shared<const std::function<void()>>(std::move(completion)) : nullptr;
-    std::lock_guard lock(submission_mutex_);
-    stop_requested_ = true;
-    dispatch_async(
-        queue_,
-        ^{
-          try {
-            stop();
-          } catch (...) {
-            stop_on_unexpected_exception();
-          }
-
-          if (callback) {
-            try {
-              enqueue_notification([callback] {
-                (*callback)();
-              },
-                                   true);
-            } catch (...) {
-              stop_on_unexpected_exception();
-            }
-          }
-        });
-  }
-
+public:
   // For anonymous listeners, after listener_started.
   [[nodiscard]] object copy_endpoint() const
     requires(std::is_same_v<Options, listener_options>)
@@ -258,7 +256,6 @@ public:
     dispatch_async(
         queue_,
         ^{
-          static_cast<void>(admission.reserved);
           run_guarded([&] {
             if (auto peer = find_ready_peer(id, admission.session)) {
               auto message = make_message(data);
@@ -327,7 +324,6 @@ public:
     dispatch_async(
         queue_,
         ^{
-          static_cast<void>(admission.reserved);
           run_guarded([&] {
             const auto& parameters = *request;
             auto peer = find_ready_peer(parameters.id, admission.session);
@@ -434,7 +430,7 @@ private:
   send_submission_queue::admission reserve_submission(
       peer_id id, size_t size, std::optional<session_id> expected_session,
       const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
-    if (stop_requested_ || !is_active()) {
+    if (!is_active()) {
       return {};
     }
     if (size > options_.common_parameters.max_message_size) {
@@ -469,25 +465,6 @@ private:
 
   [[nodiscard]] bool is_active() const noexcept {
     return lifecycle_->load() == lifecycle_state::active;
-  }
-
-  void stop() {
-    auto expected = lifecycle_state::active;
-    if (!lifecycle_->compare_exchange_strong(expected, lifecycle_state::stopping)) {
-      if (expected == lifecycle_state::failure_pending) {
-        // Finish the claimed failure before posting stop completion.
-        stop_on_unexpected_exception();
-      }
-      return;
-    }
-
-    if constexpr (is_listener()) {
-      role_storage_.listener.cancel();
-    }
-    for (auto id : peers_.ids()) {
-      invalidate(id, errc::cancelled);
-    }
-    lifecycle_->store(lifecycle_state::stopped);
   }
 
   void clear_peers() {
@@ -542,7 +519,6 @@ private:
     try {
       const auto state = lifecycle_->load();
       if (state != lifecycle_state::active &&
-          state != lifecycle_state::stopping &&
           state != lifecycle_state::failure_pending) {
         return;
       }
@@ -698,11 +674,10 @@ private:
   }
 
   template <typename Function>
-  void enqueue_notification(Function&& function, bool deliver_after_failure = false) {
-    enqueue_to_dispatcher([this, lifecycle = lifecycle_, function = std::forward<Function>(function), deliver_after_failure] {
+  void enqueue_notification(Function&& function) {
+    enqueue_to_dispatcher([this, lifecycle = lifecycle_, function = std::forward<Function>(function)] {
       const auto state = lifecycle->load();
-      if (!deliver_after_failure &&
-          (state == lifecycle_state::failure_pending || state == lifecycle_state::failed)) {
+      if (state == lifecycle_state::failure_pending || state == lifecycle_state::failed) {
         return;
       }
 
@@ -710,19 +685,17 @@ private:
         function();
       } catch (...) {
         auto expected = lifecycle_state::active;
-        if (deliver_after_failure ||
-            !lifecycle->compare_exchange_strong(expected, lifecycle_state::failure_pending)) {
-          // Shutdown already owns the transport. Let its callbacks drain.
-          std::fputs("XPC shutdown callback threw an exception\n", stderr);
+        if (!lifecycle->compare_exchange_strong(expected, lifecycle_state::failure_pending)) {
+          // Recovery already owns the transport. Let its callbacks drain.
+          std::fputs("XPC recovery callback threw an exception\n", stderr);
           return;
         }
         auto alive = alive_;
         dispatch_async(
             queue_,
             ^{
-              // This block can run after destruction. The captured lifetime flag
-              // survives the transport and is accessed only on queue_. Check it
-              // before touching this; stop_on_unexpected_exception() cleans up protocol state on this queue.
+              // Shutdown may already be in progress. The flag is accessed only
+              // on queue_; cleanup of protocol state also belongs to this queue.
               if (!*alive) {
                 return;
               }
@@ -733,13 +706,13 @@ private:
     });
   }
 
-  bool apply_peer_signing_requirement(connection& connection) const {
+  bool apply_peer_signing_requirement(connection& connection) const noexcept {
     return !options_.common_parameters.signing_requirement ||
            connection.set_peer_code_signing_requirement(
                options_.common_parameters.signing_requirement->c_str()) == 0;
   }
 
-  static errc connection_error(xpc_object_t event) {
+  [[nodiscard]] static errc connection_error(xpc_object_t event) noexcept {
     if (event == XPC_ERROR_CONNECTION_INTERRUPTED) {
       return errc::connection_interrupted;
     }
@@ -812,14 +785,6 @@ private:
     };
   }
 
-  void start() {
-    if constexpr (is_listener()) {
-      start_listener();
-    } else {
-      start_client();
-    }
-  }
-
   void start_listener()
     requires(std::is_same_v<Options, listener_options>)
   {
@@ -827,6 +792,7 @@ private:
 
     listener = connection::create_listener(options_,
                                            queue_);
+    listener.track_cancellation(operations_, queue_);
     if (!listener.get()) {
       terminate_listener(errc::connection_invalid);
       return;
@@ -838,31 +804,28 @@ private:
     }
 
     auto alive = alive_;
+    auto operations = operations_;
+    auto queue = queue_;
     listener.set_event_handler(
         ^(xpc_object_t event) {
-          if (!*alive) {
-            return;
-          }
-
-          run_guarded([&] {
-            if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
-              // Take ownership before checking the limit so a rejected suspended
-              // connection is resumed, cancelled, and released by RAII.
-              auto peer_connection = connection::from_peer(static_cast<xpc_connection_t>(event));
-
-              if (!is_active() ||
-                  peers_.size() >= options_.listener_parameters.max_peer_count) {
-                return;
-              }
-
-              // Reject this connection if its signing requirement cannot be applied.
-              if (!add_peer(std::move(peer_connection))) {
-                return;
-              }
-            } else {
-              terminate_listener(connection_error(event));
+          if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
+            // Own and track even a suspended peer delivered during shutdown or
+            // recovery. Returning rejects it without leaving cancellation behind.
+            auto peer_connection = connection::from_peer(static_cast<xpc_connection_t>(event));
+            peer_connection.track_cancellation(operations, queue);
+            if (!*alive) {
+              return;
             }
-          });
+            run_guarded([&] {
+              if (is_active() && peers_.size() < options_.listener_parameters.max_peer_count) {
+                static_cast<void>(add_peer(std::move(peer_connection)));
+              }
+            });
+          } else if (*alive) {
+            run_guarded([&] {
+              terminate_listener(connection_error(event));
+            });
+          }
         });
 
     listener.resume();
@@ -877,6 +840,7 @@ private:
   {
     auto connection = connection::create_client(options_,
                                                 queue_);
+    connection.track_cancellation(operations_, queue_);
     if (!connection.get()) {
       enqueue_notification([this] {
         notify<&handlers::connection_retry_scheduled>(make_error_code(errc::connection_invalid));
@@ -893,13 +857,15 @@ private:
   }
 
   [[nodiscard]] std::expected<peer_id, errc> add_peer(connection connection) {
-    connection.set_target_queue(queue_);
-
     if (!apply_peer_signing_requirement(connection)) {
       return std::unexpected(errc::invalid_signing_requirement);
     }
 
-    auto added_peer = peers_.add(std::move(connection));
+    std::optional<std::chrono::steady_clock::time_point> handshake_deadline;
+    if constexpr (is_listener()) {
+      handshake_deadline = std::chrono::steady_clock::now() + options_.listener_parameters.handshake_timeout;
+    }
+    auto added_peer = peers_.add(std::move(connection), handshake_deadline);
     auto id = added_peer.first;
     auto& peer_connection = added_peer.second.get_connection();
 
@@ -918,7 +884,9 @@ private:
 
     peer_connection.resume();
 
-    if (!is_listener()) {
+    if constexpr (is_listener()) {
+      schedule_tick();
+    } else {
       begin_handshake(id);
     }
 
@@ -989,6 +957,10 @@ private:
   void handle_hello(peer_id id,
                     peer& target_peer,
                     std::optional<dictionary> reply) {
+    if (target_peer.handshake_expired(std::chrono::steady_clock::now())) {
+      invalidate(id, errc::handshake_timeout);
+      return;
+    }
     if (!is_listener() ||
         !reply) {
       invalidate(id,
@@ -1089,12 +1061,14 @@ private:
         });
 
     auto alive = alive_;
+    auto lifetime = operations_->make_token();
     connection::send_message_with_reply_parameters send_message_parameters{
         .message = parameters.message,
         .queue = queue_,
     };
     // Assign the Block separately because clang-format misformats a Block in a designated initializer.
     send_message_parameters.handler = ^(xpc_object_t event) {
+      static_cast<void>(lifetime);
       if (!*alive) {
         return;
       }
@@ -1231,6 +1205,13 @@ private:
 
   void handle_connection_event_failure(peer_id id,
                                        errc error) {
+    if constexpr (!is_listener()) {
+      if (error == errc::signature_rejected) {
+        terminate_client(error, id);
+        return;
+      }
+    }
+
     fail_peer(id,
               error,
               error == errc::connection_interrupted
@@ -1296,61 +1277,73 @@ private:
   }
 
   void tick() noexcept {
+    tick_at_.reset();
     run_guarded([&] {
       auto now = std::chrono::steady_clock::now();
       auto actions = peers_.collect_tick_actions(now);
-      if (!is_listener()) {
+      if constexpr (!is_listener()) {
         for (auto id : actions.handshake_retry_target_peer_ids) {
           begin_handshake(id);
         }
       }
 
+      for (auto id : actions.handshake_expired_peer_ids) {
+        invalidate(id, errc::handshake_timeout);
+      }
       for (auto id : actions.expired_peer_ids) {
         invalidate(id,
                    errc::request_timeout);
       }
 
-      if (is_active() &&
-          !is_listener() &&
-          peers_.empty() &&
-          now >= reconnect_at_) {
-        start();
+      if constexpr (!is_listener()) {
+        if (is_active() && peers_.empty() && now >= reconnect_at_) {
+          start_client();
+        }
       }
     });
 
-    // tick can stop during its work. Do not reserve another timer in that case.
+    schedule_tick();
+  }
+
+  // Run on queue_. New accepted peers can shorten the next wait, but never
+  // postpone an already scheduled tick. Reuse the same cancellable timer.
+  void schedule_tick() noexcept {
     if (!is_active()) {
       return;
     }
-
-    auto alive = alive_;
-    dispatch_after(
-        dispatch_time(DISPATCH_TIME_NOW,
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          options_.common_parameters.tick_interval)
-                          .count()),
-        queue_,
-        ^{
-          if (!*alive) {
-            return;
-          }
-
-          tick();
-        });
+    const auto now = std::chrono::steady_clock::now();
+    auto next = now + options_.common_parameters.tick_interval;
+    if constexpr (is_listener()) {
+      if (auto deadline = peers_.next_handshake_deadline(); deadline && *deadline < next) {
+        next = *deadline;
+      }
+    }
+    if (tick_at_ && *tick_at_ <= next) {
+      return;
+    }
+    tick_at_ = next;
+    const auto delay = next > now ? next - now : std::chrono::steady_clock::duration::zero();
+    dispatch_source_set_timer(
+        tick_timer_,
+        dispatch_time(DISPATCH_TIME_NOW, std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()),
+        DISPATCH_TIME_FOREVER, 0);
   }
 
   const Options options_;
 
+  inline static const char queue_key_{};
   dispatch_queue_t queue_{nullptr};
+  dispatch_source_t tick_timer_{nullptr};
+  std::optional<std::chrono::steady_clock::time_point> tick_at_; // only accessed on queue_
+  const not_null_shared_ptr_t<async_operations> operations_{std::make_shared<async_operations>()};
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
   pqrs::not_null_shared_ptr_t<std::atomic<lifecycle_state>> lifecycle_{
       std::make_shared<std::atomic<lifecycle_state>>(lifecycle_state::active)};
-  bool started_{false};
   const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
+  signal_slot::scoped_connection initial_subscription_;
   [[no_unique_address]] transport_role_storage<Options> role_storage_;
   peers peers_;
   std::mutex submission_mutex_;
-  bool stop_requested_{false}; // protected by submission_mutex_
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
   const pqrs::not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};

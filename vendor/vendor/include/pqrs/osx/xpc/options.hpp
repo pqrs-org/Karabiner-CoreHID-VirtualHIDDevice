@@ -17,6 +17,7 @@ struct common_options {
     // Code signing requirement that remote peers must satisfy, in either role.
     // nullopt skips this check and permits unsigned peers for development.
     // An invalid requirement prevents the connection from being used.
+    // Embedded NUL characters are rejected by validate().
     std::optional<std::string> signing_requirement;
 
     // Maximum payload size in bytes for outgoing and incoming messages/replies.
@@ -60,7 +61,8 @@ struct common_options {
     size_t max_pending_request_count{128};
 
     [[nodiscard]] bool validate() const noexcept {
-      return request_timeout.count() > 0 &&
+      return (!signing_requirement || signing_requirement->find('\0') == std::string::npos) &&
+             request_timeout.count() > 0 &&
              request_timeout <= std::chrono::hours{1} &&
              tick_interval.count() > 0 &&
              tick_interval <= std::chrono::hours{1} &&
@@ -82,16 +84,19 @@ struct common_options {
 struct listener_options final : public common_options {
   struct parameters final {
     // launchd Mach service name to listen on; empty creates an anonymous listener.
+    // Must not contain embedded NUL characters.
     std::string service_name;
 
     // Maximum number of accepted peer connections retained by this listener.
     // Must be positive. Connections beyond this limit are cancelled before
     // they enter the application protocol handshake.
-    // The listener does not time out accepted peers while waiting for the hello
-    // message, so unsigned silent connections could occupy every slot. Production
-    // listeners should set signing_requirement to restrict slots to trusted peers;
-    // without that trust boundary, max_peer_count only bounds resource usage.
-    size_t max_peer_count{128};
+    size_t max_peer_count{1024};
+
+    // Maximum wait for the first hello on an accepted connection. The deadline
+    // ends when the protocol handshake succeeds, independent of dispatcher delivery.
+    // This deadline can wake the transport sooner than tick_interval.
+    // Established idle peers are unaffected. Must be positive and at most one hour.
+    std::chrono::milliseconds handshake_timeout{30000};
   };
 
   struct configuration final {
@@ -110,7 +115,10 @@ struct listener_options final : public common_options {
 
   [[nodiscard]] bool validate() const noexcept {
     return common_parameters.validate() &&
-           listener_parameters.max_peer_count > 0;
+           listener_parameters.service_name.find('\0') == std::string::npos &&
+           listener_parameters.max_peer_count > 0 &&
+           listener_parameters.handshake_timeout > std::chrono::milliseconds::zero() &&
+           listener_parameters.handshake_timeout <= std::chrono::hours{1};
   }
 
   parameters listener_parameters;
@@ -119,6 +127,7 @@ struct listener_options final : public common_options {
 struct client_options final : public common_options {
   struct parameters final {
     // launchd Mach service name to connect to when endpoint is empty.
+    // Must not contain embedded NUL characters when used.
     std::string service_name;
 
     // Look up a named service in the privileged bootstrap domain.
@@ -136,7 +145,8 @@ struct client_options final : public common_options {
     object endpoint{};
 
     [[nodiscard]] bool validate() const noexcept {
-      return reconnect_interval.count() > 0 &&
+      return (endpoint || service_name.find('\0') == std::string::npos) &&
+             reconnect_interval.count() > 0 &&
              reconnect_interval <= std::chrono::hours{1} &&
              (!endpoint ||
               xpc_get_type(endpoint.get()) == XPC_TYPE_ENDPOINT);

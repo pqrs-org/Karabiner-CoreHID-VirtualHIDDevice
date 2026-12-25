@@ -94,10 +94,6 @@ public:
       }
 
       create_client();
-
-      if (client_) {
-        client_->async_start();
-      }
     });
   }
 
@@ -238,9 +234,9 @@ private:
 
   // This method is executed in the dispatcher thread.
   void create_client() {
-    auto created_client = xpc::client::make(
-        weak_dispatcher_,
-        xpc::client_options({
+    auto created_client = xpc::client::make({
+        .dispatcher = weak_dispatcher_,
+        .options = xpc::client_options({
             .common_parameters = {
                 .max_message_size = constants::xpc_max_message_size,
             },
@@ -248,7 +244,8 @@ private:
                 .service_name = constants::get_mach_service_name(),
                 .privileged = true,
             },
-        }));
+        }),
+    });
     if (!created_client) {
       return;
     }
@@ -276,9 +273,6 @@ private:
                 reset_transport();
                 if (action != xpc::client_recovery_action::correct_configuration) {
                   create_client();
-                  if (client_) {
-                    client_->async_start();
-                  }
                 }
               },
               when_now() + std::chrono::seconds(1));

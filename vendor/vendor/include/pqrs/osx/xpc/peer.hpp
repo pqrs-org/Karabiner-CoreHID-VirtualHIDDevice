@@ -55,8 +55,8 @@ public:
     bool handshake;
   };
 
-  explicit peer(connection connection)
-      : connection_(std::move(connection)) {}
+  explicit peer(connection connection, std::optional<std::chrono::steady_clock::time_point> handshake_deadline = std::nullopt)
+      : connection_(std::move(connection)), handshake_deadline_(handshake_deadline) {}
 
   [[nodiscard]] connection& get_connection() noexcept {
     return connection_;
@@ -88,6 +88,7 @@ public:
     // remote peer whose identity can be used.
     identity_ = connection_.get_peer_identity();
     ready_for_communication_ = true;
+    handshake_deadline_.reset();
     connection_interrupted_ = false;
     return true;
   }
@@ -117,6 +118,14 @@ public:
     return !ready_for_communication_ &&
            pending_requests_.empty() &&
            now >= handshake_retry_at_;
+  }
+
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> handshake_deadline() const noexcept {
+    return handshake_deadline_;
+  }
+
+  [[nodiscard]] bool handshake_expired(std::chrono::steady_clock::time_point now) const noexcept {
+    return handshake_deadline_ && now >= *handshake_deadline_;
   }
 
   [[nodiscard]] bool has_expired_pending_request(std::chrono::steady_clock::time_point now) const noexcept {
@@ -151,9 +160,8 @@ public:
   }
 
   std::optional<pending_request> take_pending_request(uint64_t id) {
-    if (auto it = pending_requests_.find(id); it != pending_requests_.end()) {
-      auto result = std::move(it->second);
-      pending_requests_.erase(it);
+    if (auto node = pending_requests_.extract(id); !node.empty()) {
+      auto result = std::move(node.mapped());
       if (!result.handshake) {
         --pending_application_request_count_;
       }
@@ -171,6 +179,7 @@ public:
 
 private:
   connection connection_;
+  std::optional<std::chrono::steady_clock::time_point> handshake_deadline_;
   const pqrs::not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
 
   std::optional<peer_identity> identity_;

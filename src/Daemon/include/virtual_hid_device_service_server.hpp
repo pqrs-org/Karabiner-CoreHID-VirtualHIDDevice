@@ -4,6 +4,7 @@
 #include "virtual_hid_device_service_clients_manager.hpp"
 #include <chrono>
 #include <csignal>
+#include <future>
 #include <memory>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/constants.hpp>
@@ -11,6 +12,7 @@
 #include <pqrs/osx/xpc.hpp>
 #include <pqrs/signal_slot/scoped_connection.hpp>
 #include <span>
+#include <stdexcept>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -89,6 +91,22 @@ private:
   }
 
   void create_server() {
+    // Factory startup is automatic. Assign and subscribe on the dispatcher
+    // before any transport notification can run.
+    if (!dispatcher_thread()) {
+      auto task = std::make_shared<std::packaged_task<void()>>([this] {
+        create_server();
+      });
+      auto ready = task->get_future();
+      if (!enqueue_to_dispatcher([task] {
+            (*task)();
+          })) {
+        throw std::runtime_error("Dispatcher is unavailable while creating the server");
+      }
+      ready.get();
+      return;
+    }
+
     virtual_hid_device_service_clients_manager_ = std::make_unique<virtual_hid_device_service_clients_manager>(weak_dispatcher_);
     clients_manager_connection_ = virtual_hid_device_service_clients_manager_->connect({
         .status_changed = [this](auto peer_id, const auto& status) {
@@ -110,16 +128,17 @@ private:
         },
     });
 
-    auto created_server = xpc::listener::make(
-        weak_dispatcher_,
-        xpc::listener_options({
+    auto created_server = xpc::listener::make({
+        .dispatcher = weak_dispatcher_,
+        .options = xpc::listener_options({
             .common_parameters = {
                 .max_message_size = pqrs::karabiner::virtual_hid_device_service::corehid::constants::xpc_max_message_size,
             },
             .listener_parameters = {
                 .service_name = pqrs::karabiner::virtual_hid_device_service::corehid::constants::get_mach_service_name(),
             },
-        }));
+        }),
+    });
     if (!created_server) {
       logger::get_logger()->error("virtual_hid_device_service_server: invalid XPC listener options");
       return;
@@ -186,8 +205,6 @@ private:
           }
         },
     });
-
-    server_->async_start();
   }
 
   std::vector<uint8_t> handle_peer_request(const xpc::peer_context& peer, std::span<const uint8_t> buffer) {
