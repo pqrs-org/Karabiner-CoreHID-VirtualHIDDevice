@@ -79,7 +79,16 @@ int main(int argc, char* argv[]) {
     dispatch_resume(sigterm_source);
   }
 
-  server = std::make_unique<virtual_hid_device_service_server>();
+  auto created_server = virtual_hid_device_service_server::make({
+      .dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher(),
+  });
+  if (!created_server) {
+    logger::get_logger()->error("Could not create CoreHID service server: {0}",
+                                virtual_hid_device_service_server::make_error_message(created_server.error()));
+    pqrs::dispatcher::extra::terminate_shared_dispatcher();
+    return EXIT_FAILURE;
+  }
+  server = std::move(*created_server);
   karabiner_corehid_monitor_accessibility_permission();
 
   //

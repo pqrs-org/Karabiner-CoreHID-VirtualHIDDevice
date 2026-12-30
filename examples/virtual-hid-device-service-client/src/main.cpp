@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/hid_report.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pthread.h>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -45,8 +47,9 @@ int main() {
       pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
 
   std::mutex client_mutex;
-  auto client1 = std::make_unique<pqrs::karabiner::virtual_hid_device_service::corehid::client>();
-  auto client2 = std::make_unique<pqrs::karabiner::virtual_hid_device_service::corehid::client>();
+  using client = pqrs::karabiner::virtual_hid_device_service::corehid::client;
+  std::unique_ptr<client> client1;
+  std::unique_ptr<client> client2;
 
   std::mutex keyboard_thread_mutex;
   std::unique_ptr<std::thread> keyboard_thread1;
@@ -59,7 +62,7 @@ int main() {
   // client1
   //
 
-  auto client1_connection = client1->connect({
+  client::handlers handlers1{
       .warning_reported = [](auto&& message) {
         std::cout << "warning: " << message << std::endl;
       },
@@ -159,15 +162,13 @@ int main() {
           }
         }
       },
-  });
-
-  client1->async_start();
+  };
 
   //
   // client2
   //
 
-  auto client2_connection = client2->connect({
+  client::handlers handlers2{
       .warning_reported = [](const auto& message) {
         std::cout << "client2 warning: " << message << std::endl;
       },
@@ -217,9 +218,36 @@ int main() {
         }
       },
       // .virtual_hid_pointing_ready is omitted because client2 only initializes a keyboard.
-  });
+  };
 
-  client2->async_start();
+  {
+    struct startup_task final : pqrs::dispatcher::dispatcher_client {
+      startup_task() : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {}
+      ~startup_task() override { detach_from_dispatcher(); }
+    } startup;
+    auto task = std::make_shared<std::packaged_task<void()>>([&] {
+      auto first = client::make({
+          .dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher(),
+          .handlers = std::move(handlers1),
+      });
+      if (!first) { throw std::runtime_error(std::string(client::make_error_message(first.error()))); }
+      client1 = std::move(*first);
+      auto second = client::make({
+          .dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher(),
+          .handlers = std::move(handlers2),
+      });
+      if (!second) { throw std::runtime_error(std::string(client::make_error_message(second.error()))); }
+      client2 = std::move(*second);
+    });
+    auto ready = task->get_future();
+    if (!startup.enqueue_to_dispatcher([task] {
+          (*task)();
+        })) {
+      throw std::runtime_error("Dispatcher is unavailable during client setup");
+    }
+    task.reset();
+    ready.get();
+  }
 
   //
   // Wait control-c
@@ -241,11 +269,6 @@ int main() {
   //
   // Termination
   //
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-  client1_connection.reset();
-  client2_connection.reset();
 
   {
     // Destruction waits for dispatcher callbacks, so release the lock first.

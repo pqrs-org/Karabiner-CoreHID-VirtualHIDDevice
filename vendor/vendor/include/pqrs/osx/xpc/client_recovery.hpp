@@ -9,7 +9,7 @@
 namespace pqrs::osx::xpc {
 
 enum class client_recovery_action {
-  // Destroy this client after signal delivery and create a new instance.
+  // Destroy this client after the current callback and create a new instance.
   recreate_client,
 
   // Update or restart the peer, then create a new client instance.

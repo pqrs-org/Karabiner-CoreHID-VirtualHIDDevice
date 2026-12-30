@@ -4,15 +4,15 @@
 #include "virtual_hid_device_service_clients_manager.hpp"
 #include <chrono>
 #include <csignal>
+#include <expected>
 #include <future>
 #include <memory>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/constants.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/hid_report.hpp>
 #include <pqrs/osx/xpc.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
 #include <span>
-#include <stdexcept>
+#include <string_view>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,17 +26,51 @@ private:
   pqrs::dispatcher::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  virtual_hid_device_service_server()
-      : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {
-    dispatcher_client_constructor_exception_guard_.initialize(
-        [&] {
-          create_server();
+  using make_error = xpc::make_error;
 
-          logger::get_logger()->debug("virtual_hid_device_service_server is initialized");
+  [[nodiscard]] static std::string_view make_error_message(make_error error) noexcept {
+    switch (error) {
+      case make_error::invalid_options:
+        return "Invalid listener options";
+      case make_error::dispatcher_unavailable:
+        return "Dispatcher is unavailable";
+    }
+    return "Unknown service server factory error";
+  }
+
+  struct make_parameters final {
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    xpc::listener_options options{xpc::listener_options::configuration{
+        .common_parameters = {
+            .max_message_size = pqrs::karabiner::virtual_hid_device_service::corehid::constants::xpc_max_message_size,
         },
-        [this] {
-          cleanup();
-        });
+        .listener_parameters = {
+            .service_name = pqrs::karabiner::virtual_hid_device_service::corehid::constants::get_mach_service_name(),
+        },
+    }};
+  };
+
+  // Create and assign the listener on the dispatcher before notifications can run.
+  // Wait for local setup and return its failure reason; native activation remains
+  // asynchronous. Keep the dispatcher alive until destruction finishes.
+  // Allocation failures may throw.
+  [[nodiscard]] static std::expected<std::unique_ptr<virtual_hid_device_service_server>, make_error> make(make_parameters parameters) {
+    if (!parameters.options.validate()) {
+      return std::unexpected(make_error::invalid_options);
+    }
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<virtual_hid_device_service_server>(
+        new virtual_hid_device_service_server(dispatcher, std::move(parameters.options)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    if (auto started = result->create_server(); !started) {
+      return std::unexpected(started.error());
+    }
+    return result;
   }
 
   ~virtual_hid_device_service_server() override {
@@ -50,10 +84,15 @@ public:
   }
 
 private:
+  virtual_hid_device_service_server(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
+                                    xpc::listener_options options)
+      : dispatcher_client(std::move(dispatcher)),
+        options_(std::move(options)) {
+    dispatcher_client_constructor_exception_guard_.initialize();
+  }
+
   // Destroy the client entries along with the server that assigned their peer IDs.
   void cleanup() noexcept {
-    clients_manager_connection_.reset();
-    server_connection_.reset();
     server_ = nullptr;
     virtual_hid_device_service_clients_manager_ = nullptr;
     sessions_.clear();
@@ -90,121 +129,122 @@ private:
     virtual_hid_device_service_clients_manager_->erase_client(peer.id);
   }
 
-  void create_server() {
-    // Factory startup is automatic. Assign and subscribe on the dispatcher
+  [[nodiscard]] std::expected<void, make_error> create_server() {
+    // Factory startup is automatic. Create and assign on the dispatcher
     // before any transport notification can run.
     if (!dispatcher_thread()) {
-      auto task = std::make_shared<std::packaged_task<void()>>([this] {
-        create_server();
+      auto task = std::make_shared<std::packaged_task<std::expected<void, make_error>()>>([this] {
+        return create_server();
       });
       auto ready = task->get_future();
       if (!enqueue_to_dispatcher([task] {
             (*task)();
           })) {
-        throw std::runtime_error("Dispatcher is unavailable while creating the server");
+        return std::unexpected(make_error::dispatcher_unavailable);
       }
-      ready.get();
-      return;
+      return ready.get();
     }
 
-    virtual_hid_device_service_clients_manager_ = std::make_unique<virtual_hid_device_service_clients_manager>(weak_dispatcher_);
-    clients_manager_connection_ = virtual_hid_device_service_clients_manager_->connect({
-        .status_changed = [this](auto peer_id, const auto& status) {
-          if (auto session = sessions_.find(peer_id); session != sessions_.end() && !blocked_peers_.contains(peer_id)) {
-            const auto result = server_->async_send(peer_id,
-                                                    std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)),
-                                                    session->second);
-            if (result == xpc::submission_result::retryable ||
-                result == xpc::submission_result::session_mismatch) {
-              handle_rejected_submission(peer_id, "status notification");
-            } else if (result == xpc::submission_result::permanent_failure) {
-              logger::get_logger()->warn("peer_id:{0} XPC permanently rejected a status notification", peer_id);
-            }
-          }
-        },
-        .report_queue_overflowed = [this](auto peer_id, auto session) {
-          logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
-          server_->async_cancel_peer(peer_id, session);
+    auto created_manager = virtual_hid_device_service_clients_manager::make({
+        .dispatcher = weak_dispatcher_,
+        .handlers = {
+            .status_changed = [this](auto peer_id, const auto& status) {
+              if (auto session = sessions_.find(peer_id); session != sessions_.end() && !blocked_peers_.contains(peer_id)) {
+                const auto result = server_->async_send(peer_id,
+                                                        std::make_shared<const std::vector<uint8_t>>(virtual_hid_device_protocol::encode_status(status)),
+                                                        session->second);
+                if (result == xpc::submission_result::retryable ||
+                    result == xpc::submission_result::session_mismatch) {
+                  handle_rejected_submission(peer_id, "status notification");
+                } else if (result == xpc::submission_result::permanent_failure) {
+                  logger::get_logger()->warn("peer_id:{0} XPC permanently rejected a status notification", peer_id);
+                }
+              }
+            },
+            .report_queue_overflowed = [this](auto peer_id, auto session) {
+              logger::get_logger()->warn("peer_id:{0} HID report queue overflowed; disconnecting client", peer_id);
+              server_->async_cancel_peer(peer_id, session);
+            },
         },
     });
+    if (!created_manager) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    virtual_hid_device_service_clients_manager_ = std::move(*created_manager);
 
     auto created_server = xpc::listener::make({
         .dispatcher = weak_dispatcher_,
-        .options = xpc::listener_options({
-            .common_parameters = {
-                .max_message_size = pqrs::karabiner::virtual_hid_device_service::corehid::constants::xpc_max_message_size,
+        .options = options_,
+        .handlers = {
+            .listener_started = [] {
+              logger::get_logger()->debug("virtual_hid_device_service_server: listener started");
             },
-            .listener_parameters = {
-                .service_name = pqrs::karabiner::virtual_hid_device_service::corehid::constants::get_mach_service_name(),
+            .listener_recovery_required = [this](const auto& request) {
+              logger::get_logger()->error("virtual_hid_device_service_server: XPC listener failed: {0}",
+                                          request.error.message());
+              switch (request.recommended_action) {
+                case xpc::listener_recovery_action::recreate_listener:
+                  // Destroy the failed listener and its peer state after signal delivery returns.
+                  enqueue_to_dispatcher(
+                      [this] {
+                        cleanup();
+                        if (auto started = create_server(); !started) {
+                          logger::get_logger()->error("virtual_hid_device_service_server: could not recreate listener: {0}",
+                                                      make_error_message(started.error()));
+                        }
+                      },
+                      when_now() + std::chrono::seconds(1));
+                  break;
+
+                case xpc::listener_recovery_action::restart_process:
+                  // Let launchd restore the Mach service through the normal shutdown path.
+                  kill(getpid(), SIGTERM);
+                  break;
+                case xpc::listener_recovery_action::correct_configuration:
+                  break;
+              }
             },
-        }),
+            .session_started = [this](const auto& peer) {
+              sessions_.insert_or_assign(peer.id, peer.session);
+              blocked_peers_.erase(peer.id);
+              if (!is_allowed_peer(peer)) {
+                server_->async_cancel_peer(peer.id, peer.session);
+              }
+            },
+            .session_ended = [this](const auto& peer, const auto& error) {
+              handle_session_ended(peer, error);
+            },
+            .peer_setup_failed = [](const auto& peer, const auto& error) {
+              logger::get_logger()->debug("peer_id:{0} XPC peer setup failed: {1}", peer.id, error.message());
+            },
+            // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
+            .message_received = [this](const auto& peer, const auto& buffer) {
+              if (is_current_session(peer) && is_allowed_peer(peer) && !blocked_peers_.contains(peer.id) &&
+                  virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
+                handle_report(peer.id, *buffer);
+              }
+            },
+            .request_received = [this](const auto& context, const auto& buffer) {
+              const auto peer_id = context.peer.id;
+              if (!is_current_session(context.peer) || !is_allowed_peer(context.peer) || blocked_peers_.contains(peer_id)) {
+                return;
+              }
+
+              // Processing a request can also submit a status notification.
+              auto reply = handle_peer_request(context.peer, *buffer);
+              if (!blocked_peers_.contains(peer_id) &&
+                  server_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(std::move(reply))) != xpc::submission_result::accepted) {
+                handle_rejected_submission(peer_id, "reply");
+              }
+            },
+        },
     });
     if (!created_server) {
-      logger::get_logger()->error("virtual_hid_device_service_server: invalid XPC listener options");
-      return;
+      cleanup();
+      return std::unexpected(created_server.error());
     }
     server_ = std::move(*created_server);
-
-    server_connection_ = server_->connect({
-        .listener_started = [] {
-          logger::get_logger()->debug("virtual_hid_device_service_server: listener started");
-        },
-        .listener_recovery_required = [this](const auto& request) {
-          logger::get_logger()->error("virtual_hid_device_service_server: XPC listener failed: {0}",
-                                      request.error.message());
-          switch (request.recommended_action) {
-            case xpc::listener_recovery_action::recreate_listener:
-              // Destroy the failed listener and its peer state after signal delivery returns.
-              enqueue_to_dispatcher(
-                  [this] {
-                    cleanup();
-                    create_server();
-                  },
-                  when_now() + std::chrono::seconds(1));
-              break;
-
-            case xpc::listener_recovery_action::restart_process:
-              // Let launchd restore the Mach service through the normal shutdown path.
-              kill(getpid(), SIGTERM);
-              break;
-            case xpc::listener_recovery_action::correct_configuration:
-              break;
-          }
-        },
-        .session_started = [this](const auto& peer) {
-          sessions_.insert_or_assign(peer.id, peer.session);
-          blocked_peers_.erase(peer.id);
-          if (!is_allowed_peer(peer)) {
-            server_->async_cancel_peer(peer.id, peer.session);
-          }
-        },
-        .session_ended = [this](const auto& peer, const auto& error) {
-          handle_session_ended(peer, error);
-        },
-        .peer_setup_failed = [](const auto& peer, const auto& error) {
-          logger::get_logger()->debug("peer_id:{0} XPC peer setup failed: {1}", peer.id, error.message());
-        },
-        // Cancellation is asynchronous. Check messages already queued for unauthorized peers.
-        .message_received = [this](const auto& peer, const auto& buffer) {
-          if (is_current_session(peer) && is_allowed_peer(peer) && !blocked_peers_.contains(peer.id) &&
-              virtual_hid_device_service_clients_manager_->has_client(peer.id)) {
-            handle_report(peer.id, *buffer);
-          }
-        },
-        .request_received = [this](const auto& context, const auto& buffer) {
-          const auto peer_id = context.peer.id;
-          if (!is_current_session(context.peer) || !is_allowed_peer(context.peer) || blocked_peers_.contains(peer_id)) {
-            return;
-          }
-
-          // Processing a request can also submit a status notification.
-          auto reply = handle_peer_request(context.peer, *buffer);
-          if (!blocked_peers_.contains(peer_id) &&
-              server_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(std::move(reply))) != xpc::submission_result::accepted) {
-            handle_rejected_submission(peer_id, "reply");
-          }
-        },
-    });
+    return {};
   }
 
   std::vector<uint8_t> handle_peer_request(const xpc::peer_context& peer, std::span<const uint8_t> buffer) {
@@ -333,10 +373,9 @@ private:
     virtual_hid_device_service_clients_manager_->post_keyboard_report(peer_id, buffer, offset, *expected_size);
   }
 
+  const xpc::listener_options options_;
   std::unique_ptr<virtual_hid_device_service_clients_manager> virtual_hid_device_service_clients_manager_;
   std::unique_ptr<xpc::listener> server_;
   std::unordered_map<xpc::peer_id, xpc::session_id> sessions_;
   std::unordered_set<xpc::peer_id> blocked_peers_;
-  pqrs::signal_slot::scoped_connection server_connection_;
-  pqrs::signal_slot::scoped_connection clients_manager_connection_;
 };

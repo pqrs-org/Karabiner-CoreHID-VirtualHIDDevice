@@ -1,10 +1,10 @@
 [
   "pqrs_cf_bundle",
+  "pqrs_gsl",
   "pqrs_hid",
   "pqrs_osx_autorelease_pool",
   "pqrs_osx_process_info",
   "pqrs_osx_xpc",
-  "pqrs_signal_slot",
   "pqrs_spdlog",
   "ut"
 ]

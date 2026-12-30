@@ -11,18 +11,20 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/hid.hpp>
 #include <pqrs/osx/xpc.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
-#include <pqrs/signal_slot/signal.hpp>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -47,62 +49,78 @@ public:
     std::function<void(bool)> virtual_hid_pointing_ready{};
   };
 
-  // Handlers run on the dispatcher thread. Keep the returned connection while
-  // notifications are needed and reset or destroy it outside its callbacks.
-  // Handler exceptions are reported to stderr and delivery continues.
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers callbacks) {
-    if (!callbacks.warning_reported &&
-        !callbacks.connected &&
-        !callbacks.connect_failed &&
-        !callbacks.closed &&
-        !callbacks.error_occurred &&
-        !callbacks.virtual_hid_keyboard_ready &&
-        !callbacks.virtual_hid_pointing_ready) {
-      return {};
-    }
-
-    return notifications_.connect([callbacks = std::move(callbacks)](const notification& deliver) {
-      try {
-        deliver(callbacks);
-      } catch (const std::exception& error) {
-        std::fprintf(stderr, "CoreHID client: notification handler threw: %s\n", error.what());
-      } catch (...) {
-        std::fputs("CoreHID client: notification handler threw an unknown exception\n", stderr);
-      }
-    });
-  }
-
   // Methods
 
-  client()
-      : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {
-    dispatcher_client_constructor_exception_guard_.initialize();
+  using make_error = xpc::make_error;
+
+  [[nodiscard]] static std::string_view make_error_message(make_error error) noexcept {
+    switch (error) {
+      case make_error::invalid_options:
+        return "Invalid transport options";
+      case make_error::dispatcher_unavailable:
+        return "Dispatcher is unavailable";
+    }
+    return "Unknown client factory error";
   }
 
+  struct make_parameters final {
+    std::weak_ptr<dispatcher::dispatcher> dispatcher;
+    client::handlers handlers{};
+  };
+
+  // Install handlers before automatically starting the connection. Connection
+  // establishment and recovery remain asynchronous. Handlers run on the
+  // dispatcher; exceptions are reported to stderr and delivery continues.
+  // Native transport creation runs on the dispatcher; make waits for it and
+  // returns its failure reason.
+  // Handlers may run before make returns. Create and assign on the dispatcher
+  // when a handler references the owning variable. Allocation failures may throw.
+  [[nodiscard]] static std::expected<std::unique_ptr<client>, make_error> make(make_parameters parameters) {
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<client>(new client(dispatcher, std::move(parameters.handlers)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    if (result->dispatcher_thread()) {
+      if (auto started = result->create_client(); !started) {
+        return std::unexpected(started.error());
+      }
+    } else {
+      auto task = std::make_shared<std::packaged_task<std::expected<void, make_error>()>>(
+          [state = result.get()] {
+            return state->create_client();
+          });
+      auto ready = task->get_future();
+      if (!result->enqueue_to_dispatcher([task] {
+            (*task)();
+          })) {
+        return std::unexpected(make_error::dispatcher_unavailable);
+      }
+      // A live client keeps its registration until destruction; dispatcher
+      // termination requires all clients to have detached first.
+      if (auto started = ready.get(); !started) {
+        return std::unexpected(started.error());
+      }
+    }
+    return result;
+  }
+
+  // Discard queued notifications and wait for this process's transport cleanup
+  // and executing callbacks. Destruction from this client's notification
+  // handler aborts; enqueue destruction on the dispatcher to run after it returns.
+  // Destroy before stopping the dispatcher. Daemon-side cleanup has an
+  // independent lifetime.
   ~client() override {
+    for (auto scope = notification_scope::current_; scope; scope = scope->previous_) {
+      if (scope->owner_ == this) {
+        std::abort();
+      }
+    }
     detach_from_dispatcher([this] {
       reset_transport();
-    });
-    // A prior detach skips the dispatcher cleanup.
-    reset_transport();
-  }
-
-  void async_start() {
-    enqueue_to_dispatcher([this] {
-      if (client_) {
-        return;
-      }
-
-      create_client();
-    });
-  }
-
-  void async_stop() {
-    enqueue_to_dispatcher([this] {
-      ++transport_generation_;
-      reset_transport();
-
-      clear_state();
     });
   }
 
@@ -195,22 +213,36 @@ public:
   }
 
 private:
-  using notification = std::function<void(const handlers&)>;
+  client(std::weak_ptr<dispatcher::dispatcher> dispatcher, handlers callbacks)
+      : dispatcher_client(std::move(dispatcher)),
+        callbacks_(std::move(callbacks)) {
+    dispatcher_client_constructor_exception_guard_.initialize();
+  }
+
+  struct notification_scope final {
+    explicit notification_scope(client& owner) noexcept
+        : owner_(&owner), previous_(current_) {
+      current_ = this;
+    }
+    ~notification_scope() { current_ = previous_; }
+
+    const client* owner_;
+    notification_scope* previous_;
+    inline static thread_local notification_scope* current_{nullptr};
+  };
 
   template <auto Member, typename... Args>
   void notify(const Args&... args) {
-    notifications_([&](const handlers& callbacks) {
-      if (const auto& callback = callbacks.*Member) {
+    if (const auto& callback = callbacks_.*Member) {
+      notification_scope scope(*this);
+      try {
         callback(args...);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "CoreHID client: notification handler threw: %s\n", error.what());
+      } catch (...) {
+        std::fputs("CoreHID client: notification handler threw an unknown exception\n", stderr);
       }
-    });
-  }
-
-  // A signal handler can destroy the client on the dispatcher thread.
-  auto make_attachment_check() const {
-    return [this, lifetime = std::weak_ptr{lifetime_}] {
-      return !lifetime.expired() && attached();
-    };
+    }
   }
 
   // This method is executed in the dispatcher thread.
@@ -222,9 +254,11 @@ private:
     notify_readiness(false, false);
   }
 
-  // Run on the dispatcher or after detaching this client.
+  // Run on the dispatcher, including destructor cleanup after detaching.
   void reset_transport() noexcept {
-    client_connection_.reset();
+    // Invalidate forwarded notifications before tearing down the old transport.
+    ++transport_generation_;
+
     // Transport destruction also waits for its in-flight request completions.
     client_.reset();
     checking_session_.reset();
@@ -233,7 +267,8 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  void create_client() {
+  std::expected<void, make_error> create_client() {
+    const auto generation = ++transport_generation_;
     auto created_client = xpc::client::make({
         .dispatcher = weak_dispatcher_,
         .options = xpc::client_options({
@@ -245,74 +280,75 @@ private:
                 .privileged = true,
             },
         }),
+        .handlers = {
+            .client_recovery_required = [this, generation](const auto& recovery) {
+              checking_session_.reset();
+              if (peer_) {
+                handle_session_ended(generation, peer_->session);
+              }
+              enqueue_transport_callback(generation, [this, error = recovery.error] {
+                notify<&handlers::connect_failed>(error);
+              });
+
+              // Terminal failures require a new transport. Generation checks reject stale retries.
+              enqueue_to_dispatcher(
+                  [this, generation, action = recovery.recommended_action] {
+                    if (generation != transport_generation_) {
+                      return;
+                    }
+
+                    reset_transport();
+                    if (action != xpc::client_recovery_action::correct_configuration) {
+                      if (auto result = create_client(); !result) {
+                        notify<&handlers::connect_failed>(std::make_error_code(std::errc::operation_canceled));
+                      }
+                    }
+                  },
+                  when_now() + std::chrono::seconds(1));
+            },
+            .connection_retry_scheduled = [this, generation](const auto& error) {
+              enqueue_transport_callback(generation, [this, error] {
+                notify<&handlers::connect_failed>(error);
+              });
+            },
+            .session_started = [this, generation](const auto& peer) {
+              if (!peer.identity || peer.identity->get_euid() != 0) {
+                client_->async_cancel_peer(peer.id, peer.session);
+                enqueue_transport_callback(generation, [this] {
+                  notify<&handlers::warning_reported>("The XPC service is not running as root.");
+                });
+                return;
+              }
+
+              check_peer_version(generation, peer);
+            },
+            .session_ended = [this, generation](const auto& peer, const auto& error) {
+              handle_session_ended(generation, peer.session, error);
+            },
+            .message_received = [this, generation](const auto& peer, const auto& buffer) {
+              if (peer_ && peer_->session == peer.session) {
+                enqueue_transport_callback(generation, [this, session = peer.session, buffer] {
+                  if (peer_ && peer_->session == session) {
+                    handle_message(*buffer);
+                  }
+                });
+              }
+            },
+            .request_received = [this](const auto& context, const auto&) {
+              if ((!peer_ || peer_->session != context.peer.session) && checking_session_ != context.peer.session) {
+                return;
+              }
+              // A rejection during disconnect is covered by the session end.
+              static_cast<void>(client_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(protocol::encode_acknowledgment(false))));
+            },
+        },
     });
     if (!created_client) {
-      return;
+      return std::unexpected(created_client.error());
     }
     client_ = std::move(*created_client);
 
-    const auto generation = ++transport_generation_;
-
-    client_connection_ = client_->connect({
-        .client_recovery_required = [this, generation](const auto& recovery) {
-          checking_session_.reset();
-          if (peer_) {
-            handle_session_ended(generation, peer_->session);
-          }
-          enqueue_transport_callback(generation, [this, error = recovery.error] {
-            notify<&handlers::connect_failed>(error);
-          });
-
-          // Terminal failures require a new transport. Allow async_stop to cancel the retry.
-          enqueue_to_dispatcher(
-              [this, generation, action = recovery.recommended_action] {
-                if (generation != transport_generation_) {
-                  return;
-                }
-
-                reset_transport();
-                if (action != xpc::client_recovery_action::correct_configuration) {
-                  create_client();
-                }
-              },
-              when_now() + std::chrono::seconds(1));
-        },
-        .connection_retry_scheduled = [this, generation](const auto& error) {
-          enqueue_transport_callback(generation, [this, error] {
-            notify<&handlers::connect_failed>(error);
-          });
-        },
-        .session_started = [this, generation](const auto& peer) {
-          if (!peer.identity || peer.identity->get_euid() != 0) {
-            client_->async_cancel_peer(peer.id, peer.session);
-            enqueue_transport_callback(generation, [this] {
-              notify<&handlers::warning_reported>("The XPC service is not running as root.");
-            });
-            return;
-          }
-
-          check_peer_version(generation, peer);
-        },
-        .session_ended = [this, generation](const auto& peer, const auto& error) {
-          handle_session_ended(generation, peer.session, error);
-        },
-        .message_received = [this, generation](const auto& peer, const auto& buffer) {
-          if (peer_ && peer_->session == peer.session) {
-            enqueue_transport_callback(generation, [this, session = peer.session, buffer] {
-              if (peer_ && peer_->session == session) {
-                handle_message(*buffer);
-              }
-            });
-          }
-        },
-        .request_received = [this](const auto& context, const auto&) {
-          if ((!peer_ || peer_->session != context.peer.session) && checking_session_ != context.peer.session) {
-            return;
-          }
-          // A rejection during disconnect is covered by the session end.
-          static_cast<void>(client_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(protocol::encode_acknowledgment(false))));
-        },
-    });
+    return {};
   }
 
   void check_peer_version(uint64_t generation, const xpc::peer_context& peer) {
@@ -338,14 +374,11 @@ private:
               const auto daemon_version = protocol::read_version(**result);
               if (daemon_version != protocol::version) {
                 enqueue_transport_callback(generation, [this, daemon_version] {
-                  const auto is_attached = make_attachment_check();
                   notify<&handlers::warning_reported>(daemon_version
                                                           ? "XPC protocol version mismatch: client " + std::to_string(protocol::version) +
                                                                 ", daemon " + std::to_string(*daemon_version)
                                                           : "The daemon did not return a valid XPC protocol version.");
-                  if (is_attached()) {
-                    notify<&handlers::connect_failed>(std::make_error_code(std::errc::protocol_not_supported));
-                  }
+                  notify<&handlers::connect_failed>(std::make_error_code(std::errc::protocol_not_supported));
                 });
                 return;
               }
@@ -353,11 +386,8 @@ private:
               peer_ = peer;
               enqueue_transport_callback(generation, [this, session = peer.session] {
                 if (peer_ && peer_->session == session) {
-                  const auto is_attached = make_attachment_check();
                   notify<&handlers::connected>();
-                  if (is_attached()) {
-                    handle_status({false, false});
-                  }
+                  handle_status({false, false});
                 }
               });
             },
@@ -383,21 +413,16 @@ private:
       peer_.reset();
       submission_rejected_ = false;
       enqueue_transport_callback(generation, [this, error] {
-        const auto is_attached = make_attachment_check();
         if (error && error != xpc::make_error_code(xpc::errc::connection_interrupted)) {
           notify<&handlers::error_occurred>(error);
         }
-        if (is_attached()) {
-          notify<&handlers::closed>();
-        }
-        if (is_attached()) {
-          clear_state();
-        }
+        notify<&handlers::closed>();
+        clear_state();
       });
     }
   }
 
-  // A forwarded callback can still be queued when async_stop replaces its transport.
+  // A forwarded callback can still be queued when recovery replaces its transport.
   void enqueue_transport_callback(uint64_t generation, auto callback) {
     enqueue_to_dispatcher([this, generation, callback = std::move(callback)] {
       if (generation == transport_generation_) {
@@ -424,11 +449,8 @@ private:
   }
 
   void notify_readiness(bool keyboard_ready, bool pointing_ready) {
-    const auto is_attached = make_attachment_check();
     notify<&handlers::virtual_hid_keyboard_ready>(keyboard_ready);
-    if (is_attached()) {
-      notify<&handlers::virtual_hid_pointing_ready>(pointing_ready);
-    }
+    notify<&handlers::virtual_hid_pointing_ready>(pointing_ready);
   }
 
   void async_request(protocol::command command) {
@@ -524,9 +546,8 @@ private:
   }
 
   std::unique_ptr<xpc::client> client_;
-  signal_slot::scoped_connection client_connection_;
-  signal_slot::signal<void(const notification&)> notifications_;
-  const std::shared_ptr<const void> lifetime_{std::make_shared<const bool>(true)};
+
+  handlers callbacks_;
   uint64_t transport_generation_{0};
   std::optional<xpc::session_id> checking_session_;
   std::optional<xpc::peer_context> peer_;

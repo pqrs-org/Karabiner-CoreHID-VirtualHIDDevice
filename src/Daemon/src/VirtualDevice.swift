@@ -32,6 +32,7 @@ private actor ReportDelegate: HIDVirtualDeviceDelegate {
   private let isKeyboard: Bool
   private var lastSentLEDState: UInt8 = 0
   private var ledReportTask: Task<Void, Error>?
+  private var stopping = false
 
   init(isKeyboard: Bool) {
     self.isKeyboard = isKeyboard
@@ -43,6 +44,7 @@ private actor ReportDelegate: HIDVirtualDeviceDelegate {
     id: HIDReportID?,
     data: Data
   ) async throws {
+    guard !stopping else { throw CancellationError() }
     guard isKeyboard, type == .output, id?.rawValue == KeyboardLEDReportID.output.rawValue else {
       throw ReportError.unsupported
     }
@@ -66,6 +68,7 @@ private actor ReportDelegate: HIDVirtualDeviceDelegate {
         _ = await previous.result
       }
 
+      guard !stopping else { throw CancellationError() }
       guard state != lastSentLEDState else { return }
       // The existing client observes the LED state through the LED input report.
       try await device.dispatchInputReport(data: Data([KeyboardLEDReportID.input.rawValue, state]), timestamp: .now)
@@ -73,6 +76,16 @@ private actor ReportDelegate: HIDVirtualDeviceDelegate {
     }
     ledReportTask = task
     try await task.value
+  }
+
+  // Reject new LED requests, skip queued sends and wait for an in-flight send.
+  // The tail task also waits for every earlier task in the serial chain.
+  func stop() async {
+    stopping = true
+    if let task = ledReportTask {
+      _ = await task.result
+    }
+    ledReportTask = nil
   }
 
   func hidVirtualDevice(
@@ -111,28 +124,40 @@ private final class VirtualDevice {
     reports = continuation
     worker = Task.detached { [state] in
       defer { continuation.finish() }
-      guard !Task.isCancelled else { return }
+      await Self.run(
+        descriptor: descriptor, vendorID: vendorID, productID: productID,
+        countryCode: countryCode, product: product, serialNumber: serialNumber,
+        isKeyboard: isKeyboard, state: state, stream: stream)
+    }
+  }
 
-      var extraProperties: [String: AnyObject] = ["HIDDefaultBehavior": NSNumber(value: true)]
-      if isKeyboard {
-        extraProperties["CountryCode"] = NSNumber(value: countryCode)
-        extraProperties["AppleVendorSupported"] = NSNumber(value: true)
-      }
-      let properties = HIDVirtualDevice.Properties(
-        descriptor: descriptor, vendorID: vendorID, productID: productID, product: product,
-        manufacturer: "pqrs.org", serialNumber: serialNumber, locationID: 0,
-        extraProperties: extraProperties)
+  // This scope owns the native device and delegate. It returns only after
+  // application-owned report tasks have stopped and those references are released.
+  private static func run(
+    descriptor: Data, vendorID: UInt32, productID: UInt32, countryCode: UInt32,
+    product: String, serialNumber: String, isKeyboard: Bool,
+    state: DeviceState, stream: AsyncStream<InputReport>
+  ) async {
+    guard !Task.isCancelled else { return }
+    var extraProperties: [String: AnyObject] = ["HIDDefaultBehavior": NSNumber(value: true)]
+    if isKeyboard {
+      extraProperties["CountryCode"] = NSNumber(value: countryCode)
+      extraProperties["AppleVendorSupported"] = NSNumber(value: true)
+    }
+    let properties = HIDVirtualDevice.Properties(
+      descriptor: descriptor, vendorID: vendorID, productID: productID, product: product,
+      manufacturer: "pqrs.org", serialNumber: serialNumber, locationID: 0,
+      extraProperties: extraProperties)
 
-      guard let device = HIDVirtualDevice(properties: properties) else {
-        VirtualDevice.logger.error("Could not create \(product, privacy: .public)")
-        state.status.withLock { $0 = .failed }
-        return
-      }
-      let delegate = ReportDelegate(isKeyboard: isKeyboard)
-      await device.activate(delegate: delegate)
-      guard !Task.isCancelled else { return }
+    guard let device = HIDVirtualDevice(properties: properties) else {
+      logger.error("Could not create \(product, privacy: .public)")
+      state.status.withLock { $0 = .failed }
+      return
+    }
+    let delegate = ReportDelegate(isKeyboard: isKeyboard)
+    await device.activate(delegate: delegate)
+    if !Task.isCancelled {
       state.status.withLock { $0 = .ready }
-
       // One consumer per device preserves the order of input reports.
       for await report in stream {
         guard !Task.isCancelled else { break }
@@ -140,7 +165,7 @@ private final class VirtualDevice {
           try await device.dispatchInputReport(data: report.data, timestamp: report.timestamp)
         } catch {
           guard !Task.isCancelled else { break }
-          VirtualDevice.logger.error("Could not send a report for \(product, privacy: .public): \(error)")
+          logger.error("Could not send a report for \(product, privacy: .public): \(error)")
           if let reportError = error as? HIDDeviceError,
             reportError == .badArgument || reportError == .messageTooLarge
           {
@@ -150,13 +175,24 @@ private final class VirtualDevice {
           break
         }
       }
-      withExtendedLifetime(delegate) {}
     }
+    // Cancellation during activation must also drain pending delegate work.
+    await delegate.stop()
+    withExtendedLifetime(device) {}
   }
 
   deinit {
     worker.cancel()
     reports.finish()
+    let worker = worker
+    let completed = DispatchSemaphore(value: 0)
+    // C++ releases devices on its dispatcher thread, not on Swift's cooperative
+    // executor. Keep this closure independent of self while that thread waits.
+    Task.detached {
+      await worker.value
+      completed.signal()
+    }
+    completed.wait()
   }
 
   var status: Int32 {

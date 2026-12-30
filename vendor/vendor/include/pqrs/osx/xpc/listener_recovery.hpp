@@ -9,7 +9,7 @@
 namespace pqrs::osx::xpc {
 
 enum class listener_recovery_action {
-  // Destroy this listener after signal delivery and create a new instance.
+  // Destroy this listener after the current callback and create a new instance.
   recreate_listener,
 
   // Exit the process so its service manager can launch a fresh instance.

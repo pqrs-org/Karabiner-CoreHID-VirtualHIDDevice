@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -13,9 +14,8 @@
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/parameters.hpp>
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/protocol.hpp>
 #include <pqrs/osx/xpc/types.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
-#include <pqrs/signal_slot/signal.hpp>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,49 +30,45 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed{};
-    std::function<void(pqrs::osx::xpc::peer_id, pqrs::osx::xpc::session_id)> report_queue_overflowed{};
+    std::function<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed;
+    std::function<void(pqrs::osx::xpc::peer_id, pqrs::osx::xpc::session_id)> report_queue_overflowed;
   };
 
-  // Keep the returned connection while dispatcher notifications are needed.
-  [[nodiscard]] pqrs::signal_slot::scoped_connection connect(handlers callbacks) {
-    if (!callbacks.status_changed && !callbacks.report_queue_overflowed) {
-      return {};
-    }
+  enum class make_error {
+    dispatcher_unavailable,
+  };
 
-    return notifications_.connect([callbacks = std::move(callbacks)](const notification& deliver) {
-      try {
-        deliver(callbacks);
-      } catch (const std::exception& error) {
-        std::fprintf(stderr, "CoreHID clients manager: notification handler threw: %s\n", error.what());
-      } catch (...) {
-        std::fputs("CoreHID clients manager: notification handler threw an unknown exception\n", stderr);
-      }
-    });
+  [[nodiscard]] static std::string_view make_error_message(make_error error) noexcept {
+    switch (error) {
+      case make_error::dispatcher_unavailable:
+        return "Dispatcher is unavailable";
+    }
+    return "Unknown clients manager factory error";
   }
 
-  explicit virtual_hid_device_service_clients_manager(std::weak_ptr<pqrs::dispatcher::dispatcher> weak_dispatcher)
-      : dispatcher_client(weak_dispatcher) {
-    dispatcher_client_constructor_exception_guard_.initialize(
-        [this] {
-          ready_timer_.start(
-              [this] {
-                for (const auto& [peer_id, entry] : client_entries_) {
-                  if (!entry) {
-                    continue;
-                  }
-                  entry->retry_failed_devices([&] {
-                    // Publish the failed state before a replacement can become ready.
-                    check_status_changed(peer_id, *entry);
-                  });
-                  check_status_changed(peer_id, *entry);
-                }
-              },
-              std::chrono::seconds(1));
-        },
-        [this] {
-          ready_timer_.stop();
-        });
+  struct make_parameters final {
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    virtual_hid_device_service_clients_manager::handlers handlers{};
+  };
+
+  // Install handlers before automatically starting readiness checks and retries.
+  // Notifications run on the dispatcher. Keep it alive until destruction finishes.
+  // Allocation failures may throw.
+  [[nodiscard]] static std::expected<std::unique_ptr<virtual_hid_device_service_clients_manager>, make_error> make(make_parameters parameters) {
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<virtual_hid_device_service_clients_manager>(
+        new virtual_hid_device_service_clients_manager(dispatcher, std::move(parameters.handlers)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    result->start();
+    if (!result->ready_timer_.enabled()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    return result;
   }
 
   ~virtual_hid_device_service_clients_manager() override {
@@ -222,6 +218,30 @@ public:
   }
 
 private:
+  virtual_hid_device_service_clients_manager(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
+                                             handlers callbacks)
+      : dispatcher_client(std::move(dispatcher)),
+        callbacks_(std::make_shared<const handlers>(std::move(callbacks))) {
+    dispatcher_client_constructor_exception_guard_.initialize();
+  }
+
+  void start() {
+    ready_timer_.start(
+        [this] {
+          for (const auto& [peer_id, entry] : client_entries_) {
+            if (!entry) {
+              continue;
+            }
+            entry->retry_failed_devices([&] {
+              // Publish the failed state before a replacement can become ready.
+              check_status_changed(peer_id, *entry);
+            });
+            check_status_changed(peer_id, *entry);
+          }
+        },
+        std::chrono::seconds(1));
+  }
+
   using clock = std::chrono::steady_clock;
   using keyboard_parameters = pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters;
   using pointing_parameters = pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_pointing_parameters;
@@ -326,15 +346,18 @@ private:
     return it == client_entries_.end() ? nullptr : it->second.get();
   }
 
-  using notification = std::function<void(const handlers&)>;
-
   template <auto Member, typename... Args>
   void notify(const Args&... args) {
-    notifications_([&](const handlers& callbacks) {
-      if (const auto& callback = callbacks.*Member) {
+    auto callbacks = callbacks_;
+    if (const auto& callback = (*callbacks).*Member) {
+      try {
         callback(args...);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "CoreHID clients manager: notification handler threw: %s\n", error.what());
+      } catch (...) {
+        std::fputs("CoreHID clients manager: notification handler threw an unknown exception\n", stderr);
       }
-    });
+    }
   }
 
   void handle_report_queue_overflow(pqrs::osx::xpc::peer_id peer_id) {
@@ -375,7 +398,7 @@ private:
     }
   }
 
-  pqrs::signal_slot::signal<void(const notification&)> notifications_;
+  const pqrs::not_null_shared_ptr_t<const handlers> callbacks_;
   std::unordered_map<pqrs::osx::xpc::peer_id, std::unique_ptr<client_entry>> client_entries_;
 
   // Construct after potentially throwing members; destruction requires detach.

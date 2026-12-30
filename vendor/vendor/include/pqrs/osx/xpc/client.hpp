@@ -14,7 +14,7 @@ namespace pqrs::osx::xpc {
 // On client_recovery_required, follow client_recovery_request::recommended_action.
 // Destroy the transport to stop it; create a new instance to start again.
 // Keep callback state alive until destruction finishes. Defer destruction from
-// any handler until signal delivery has returned.
+// any handler until the current callback has returned.
 class client final : private impl::transport<client_options> {
 public:
   using impl::transport<client_options>::handlers;
@@ -63,7 +63,7 @@ public:
   // connections finish cancelling, reply handlers finish, and the timer is cancelled.
   // Objects retained by the caller, including reply tokens, have their own lifetime.
   // The dispatcher can then be terminated. Destroy outside handlers and the
-  // transport's own queue; defer destruction from signal delivery.
+  // transport's own queue; defer destruction from callbacks until they return.
   ~client() override = default;
 
   using impl::transport<client_options>::async_cancel_peer;
@@ -73,7 +73,6 @@ public:
   using impl::transport<client_options>::async_request_with_context;
   using impl::transport<client_options>::async_request_with_context_parameters;
   using impl::transport<client_options>::async_send;
-  using impl::transport<client_options>::connect;
   using impl::transport<client_options>::dispatcher_thread;
   using impl::transport<client_options>::enqueue_to_dispatcher;
 };

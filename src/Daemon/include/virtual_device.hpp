@@ -11,6 +11,8 @@ struct virtual_device_handle;
 
 extern "C" {
 virtual_device_handle* karabiner_corehid_create(const virtual_device_parameters* parameters);
+// Blocks until the Swift worker and its owned device have been released.
+// Call from a C++ thread, never from a Swift task or native delegate callback.
 void karabiner_corehid_release(virtual_device_handle* device);
 int32_t karabiner_corehid_status(virtual_device_handle* device);
 bool karabiner_corehid_post_report(virtual_device_handle* device,
@@ -39,6 +41,8 @@ public:
         .serial_number = "pqrs.org:Karabiner-CoreHID-VirtualHIDKeyboard",
         .is_keyboard = true,
     };
+    // Finish old native work before starting the replacement device.
+    terminate();
     handle_.reset(karabiner_corehid_create(&device_parameters));
   }
 
@@ -53,6 +57,8 @@ public:
         .serial_number = "pqrs.org:Karabiner-CoreHID-VirtualHIDPointing",
         .is_keyboard = false,
     };
+    // Finish old native work before starting the replacement device.
+    terminate();
     handle_.reset(karabiner_corehid_create(&device_parameters));
   }
 

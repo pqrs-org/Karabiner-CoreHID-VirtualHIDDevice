@@ -15,7 +15,7 @@ namespace pqrs::osx::xpc {
 // Unexpected exceptions also stop processing and require owner recovery.
 // Destroy the transport to stop it; create a new instance to start again.
 // Keep callback state alive until destruction finishes. Defer destruction from
-// any handler until signal delivery has returned.
+// any handler until the current callback has returned.
 class listener final : private impl::transport<listener_options> {
 public:
   using impl::transport<listener_options>::handlers;
@@ -63,7 +63,7 @@ public:
   // connections finish cancelling, reply handlers finish, and the timer is cancelled.
   // Objects retained by the caller, including reply tokens, have their own lifetime.
   // The dispatcher can then be terminated. Destroy outside handlers and the
-  // transport's own queue; defer destruction from signal delivery.
+  // transport's own queue; defer destruction from callbacks until they return.
   ~listener() override = default;
 
   using impl::transport<listener_options>::async_cancel_peer;
@@ -73,7 +73,6 @@ public:
   using impl::transport<listener_options>::async_request_with_context;
   using impl::transport<listener_options>::async_request_with_context_parameters;
   using impl::transport<listener_options>::async_send;
-  using impl::transport<listener_options>::connect;
   using impl::transport<listener_options>::copy_endpoint;
   using impl::transport<listener_options>::dispatcher_thread;
   using impl::transport<listener_options>::enqueue_to_dispatcher;

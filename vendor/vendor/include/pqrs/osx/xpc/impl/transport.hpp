@@ -30,7 +30,6 @@
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
-#include <pqrs/signal_slot.hpp>
 #include <type_traits>
 #include <utility>
 #include <xpc/xpc.h>
@@ -67,16 +66,6 @@ struct transport_handlers<listener_options> final {
   std::function<void(const peer_context&, const std::error_code&)> peer_setup_failed{};
   std::function<void(const peer_context&, std::shared_ptr<const std::vector<uint8_t>>)> message_received{};
   std::function<void(const request_context&, std::shared_ptr<const std::vector<uint8_t>>)> request_received{};
-
-  [[nodiscard]] bool empty() const noexcept {
-    return !listener_started &&
-           !listener_recovery_required &&
-           !session_started &&
-           !session_ended &&
-           !peer_setup_failed &&
-           !message_received &&
-           !request_received;
-  }
 };
 
 template <>
@@ -87,15 +76,6 @@ struct transport_handlers<client_options> final {
   std::function<void(const peer_context&, const std::error_code&)> session_ended{};
   std::function<void(const peer_context&, std::shared_ptr<const std::vector<uint8_t>>)> message_received{};
   std::function<void(const request_context&, std::shared_ptr<const std::vector<uint8_t>>)> request_received{};
-
-  [[nodiscard]] bool empty() const noexcept {
-    return !client_recovery_required &&
-           !connection_retry_scheduled &&
-           !session_started &&
-           !session_ended &&
-           !message_received &&
-           !request_received;
-  }
 };
 
 template <typename Options>
@@ -118,40 +98,24 @@ class transport : public pqrs::dispatcher::dispatcher_client {
 public:
   using handlers = transport_handlers<Options>;
 
-  // All handlers and completions run on the supplied dispatcher. Empty handlers
-  // are skipped. Keep the connection alive while its handlers are needed.
-  // Reset it and destroy or recreate the transport outside signal delivery.
-  // If a handler throws, the remaining subscribers still receive that notification.
-  // The first exception triggers recovery after notifying the remaining subscribers.
-  // session_started reports a peer ready for application messages.
-  // session_ended reports the end of an established session. Use context.session
-  // to correlate these notifications and failures of pending requests.
-  // Terminal failures stop processing, abandon pending operations, and report
-  // the recommended recovery action. Clear active session state when replacing
-  // a failed transport.
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
-    // Copying a callable can destroy this transport.
-    auto weak = pqrs::make_weak(notifications_);
-    return subscribe(weak, handlers(callbacks));
-  }
-
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
-    return subscribe(pqrs::make_weak(notifications_), std::move(callbacks));
-  }
+  // Handlers and completions run on the supplied dispatcher. Empty handlers
+  // are skipped. Defer destruction/recreation until the current callback returns.
+  // Handler exceptions trigger recovery; terminal failures abandon pending work.
+  // session_started announces readiness; session_ended identifies the ended session.
 
 private:
   transport(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
             const Options& options,
             handlers callbacks = {})
       : dispatcher_client(dispatcher),
-        options_(options) {
+        options_(options),
+        callbacks_(std::make_shared<const handlers>(std::move(callbacks))) {
     static_assert(std::is_same_v<Options,
                                  listener_options> ||
                   std::is_same_v<Options,
                                  client_options>);
 
     constructor_guard_.initialize([&] {
-      initial_subscription_ = connect(std::move(callbacks));
       queue_ = dispatch_queue_create("org.pqrs.xpc.transport",
                                      DISPATCH_QUEUE_SERIAL);
       dispatch_queue_set_specific(queue_, &queue_key_, this, nullptr);
@@ -634,43 +598,10 @@ private:
     });
   }
 
-  using notification = std::function<void(const handlers&)>;
-  using notification_signal = signal_slot::signal<void(const notification&, std::exception_ptr&)>;
-
-  static signal_slot::scoped_connection subscribe(const std::weak_ptr<notification_signal>& weak,
-                                                  handlers&& callbacks) {
-    if (callbacks.empty()) {
-      return {};
-    }
-
-    auto stored = std::make_shared<handlers>(std::move(callbacks));
-    if (auto notifications = weak.lock()) {
-      return notifications->connect([stored = std::move(stored)](const notification& deliver, std::exception_ptr& first_error) {
-        try {
-          deliver(*stored);
-        } catch (...) {
-          if (!first_error) {
-            first_error = std::current_exception();
-          }
-        }
-      });
-    }
-
-    return {};
-  }
-
   template <auto Member, typename... Args>
   void notify(const Args&... args) {
-    std::exception_ptr first_error;
-    (*notifications_)([&](const handlers& callbacks) {
-      if (const auto& callback = callbacks.*Member) {
-        callback(args...);
-      }
-    },
-                      first_error);
-    if (first_error) {
-      std::rethrow_exception(first_error);
-    }
+    auto callbacks = callbacks_;
+    if (const auto& callback = (*callbacks).*Member) { callback(args...); }
   }
 
   template <typename Function>
@@ -1339,8 +1270,7 @@ private:
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
   pqrs::not_null_shared_ptr_t<std::atomic<lifecycle_state>> lifecycle_{
       std::make_shared<std::atomic<lifecycle_state>>(lifecycle_state::active)};
-  const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
-  signal_slot::scoped_connection initial_subscription_;
+  const pqrs::not_null_shared_ptr_t<const handlers> callbacks_;
   [[no_unique_address]] transport_role_storage<Options> role_storage_;
   peers peers_;
   std::mutex submission_mutex_;
