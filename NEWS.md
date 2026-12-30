@@ -1,5 +1,18 @@
 # Changelog
 
+## Karabiner-CoreHID-VirtualHIDDevice 3.0.0
+
+- 📅 Release date
+    - Dec 30, 2026
+- ⚠️ Breaking changes
+    - C++ clients now use `client::make(make_parameters)` with a dispatcher and handlers to connect automatically and return creation errors through `std::expected`. Removed the public constructor, `connect()`, `async_start()`, and `async_stop()`.
+    - C++ clients must now be destroyed outside their notification handlers.
+- ⚡️ Improvements
+    - Virtual device cleanup now waits for pending work to finish before releasing or replacing devices.
+    - Updated dependent vendor code:
+        - pqrs::osx::xpc v13.1.0
+        - pqrs::spdlog v7.0.0
+
 ## Karabiner-CoreHID-VirtualHIDDevice 2.2.0
 
 - 📅 Release date
