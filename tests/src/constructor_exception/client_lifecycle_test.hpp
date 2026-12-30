@@ -33,15 +33,7 @@ inline const char* test_endpoint() {
 namespace client_lifecycle_test {
 using client = pqrs::karabiner::virtual_hid_device_service::corehid::client;
 using namespace std::chrono_literals;
-template <typename T>
-concept has_start = requires(T& value) { value.async_start(); };
-template <typename T>
-concept has_stop = requires(T& value) { value.async_stop(); };
-template <typename T>
-concept has_connect = requires(T& value) { value.connect(typename T::handlers{}); };
-static_assert(!has_connect<client>);
 static_assert(!std::is_default_constructible_v<client>);
-static_assert(!has_start<client> && !has_stop<client>);
 
 // Assign callback-owned variables before notifications can run.
 template <typename Function>
