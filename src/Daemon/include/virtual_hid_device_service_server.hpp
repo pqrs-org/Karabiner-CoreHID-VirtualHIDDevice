@@ -67,8 +67,24 @@ public:
     if (!result->attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
-    if (auto started = result->create_server(); !started) {
-      return std::unexpected(started.error());
+    if (result->dispatcher_thread()) {
+      if (auto started = result->create_server(); !started) {
+        return std::unexpected(started.error());
+      }
+    } else {
+      auto task = std::make_shared<std::packaged_task<std::expected<void, make_error>()>>(
+          [state = result.get()] {
+            return state->create_server();
+          });
+      auto ready = task->get_future();
+      if (!result->enqueue_to_dispatcher([task] {
+            (*task)();
+          })) {
+        return std::unexpected(make_error::dispatcher_unavailable);
+      }
+      if (auto started = ready.get(); !started) {
+        return std::unexpected(started.error());
+      }
     }
     return result;
   }
@@ -77,8 +93,6 @@ public:
     detach_from_dispatcher([this] {
       cleanup();
     });
-    // A prior detach skips the dispatcher cleanup.
-    cleanup();
 
     logger::get_logger()->debug("virtual_hid_device_service_server is terminated");
   }
@@ -129,22 +143,9 @@ private:
     virtual_hid_device_service_clients_manager_->erase_client(peer.id);
   }
 
+  // Run on the dispatcher for both initial startup and recovery. Assign the
+  // listener before any transport notification can run.
   [[nodiscard]] std::expected<void, make_error> create_server() {
-    // Factory startup is automatic. Create and assign on the dispatcher
-    // before any transport notification can run.
-    if (!dispatcher_thread()) {
-      auto task = std::make_shared<std::packaged_task<std::expected<void, make_error>()>>([this] {
-        return create_server();
-      });
-      auto ready = task->get_future();
-      if (!enqueue_to_dispatcher([task] {
-            (*task)();
-          })) {
-        return std::unexpected(make_error::dispatcher_unavailable);
-      }
-      return ready.get();
-    }
-
     auto created_manager = virtual_hid_device_service_clients_manager::make({
         .dispatcher = weak_dispatcher_,
         .handlers = {

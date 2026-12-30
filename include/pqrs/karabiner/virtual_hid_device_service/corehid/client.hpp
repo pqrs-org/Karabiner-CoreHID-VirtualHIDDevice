@@ -126,7 +126,7 @@ public:
 
   void async_virtual_hid_keyboard_initialize(const pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters& parameters) {
     enqueue_to_dispatcher([this, parameters] {
-      if (last_virtual_hid_keyboard_ready_ == true &&
+      if (last_virtual_hid_keyboard_ready_ &&
           last_virtual_hid_keyboard_parameters_ == parameters) {
         return;
       }
@@ -155,7 +155,7 @@ public:
 
   void async_virtual_hid_pointing_initialize(const virtual_hid_pointing_parameters& parameters) {
     enqueue_to_dispatcher([this, parameters] {
-      if (last_virtual_hid_pointing_ready_ == true &&
+      if (last_virtual_hid_pointing_ready_ &&
           last_virtual_hid_pointing_parameters_ == parameters) {
         return;
       }
@@ -247,8 +247,8 @@ private:
 
   // This method is executed in the dispatcher thread.
   void clear_state() {
-    last_virtual_hid_keyboard_ready_ = std::nullopt;
-    last_virtual_hid_pointing_ready_ = std::nullopt;
+    last_virtual_hid_keyboard_ready_ = false;
+    last_virtual_hid_pointing_ready_ = false;
     last_virtual_hid_keyboard_parameters_ = std::nullopt;
     last_virtual_hid_pointing_parameters_ = std::nullopt;
     notify_readiness(false, false);
@@ -553,8 +553,8 @@ private:
   std::optional<xpc::peer_context> peer_;
   bool submission_rejected_{false};
 
-  std::optional<bool> last_virtual_hid_keyboard_ready_;
-  std::optional<bool> last_virtual_hid_pointing_ready_;
+  bool last_virtual_hid_keyboard_ready_{false};
+  bool last_virtual_hid_pointing_ready_{false};
 
   std::optional<pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters> last_virtual_hid_keyboard_parameters_;
   std::optional<virtual_hid_pointing_parameters> last_virtual_hid_pointing_parameters_;

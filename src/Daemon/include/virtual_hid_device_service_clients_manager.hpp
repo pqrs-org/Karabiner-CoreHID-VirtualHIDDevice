@@ -15,6 +15,7 @@
 #include <pqrs/karabiner/virtual_hid_device_service/corehid/protocol.hpp>
 #include <pqrs/osx/xpc/types.hpp>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -80,9 +81,7 @@ public:
 
   // This method needs to be called in the dispatcher thread.
   void create_client(pqrs::osx::xpc::peer_id peer_id, pqrs::osx::xpc::session_id session) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     auto log_label = fmt::format("peer_id:{0}", peer_id);
 
@@ -108,9 +107,7 @@ public:
 
   // This method needs to be called in the dispatcher thread.
   void erase_client(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     auto log_label = fmt::format("peer_id:{0}", peer_id);
 
@@ -123,9 +120,7 @@ public:
 
   void initialize_keyboard(pqrs::osx::xpc::peer_id peer_id,
                            const pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters& parameters) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
       entry->initialize_keyboard(parameters, [&] {
@@ -135,9 +130,7 @@ public:
   }
 
   void terminate_keyboard(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
       entry->terminate_keyboard();
@@ -146,9 +139,7 @@ public:
 
   void initialize_pointing(pqrs::osx::xpc::peer_id peer_id,
                            const pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_pointing_parameters& parameters) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
       entry->initialize_pointing(parameters, [&] {
@@ -158,9 +149,7 @@ public:
   }
 
   void terminate_pointing(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
       entry->terminate_pointing();
@@ -169,9 +158,7 @@ public:
 
   // This method needs to be called in the dispatcher thread.
   void virtual_hid_keyboard_reset(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id); entry && !entry->reset_keyboard()) {
       handle_report_queue_overflow(peer_id);
@@ -180,9 +167,7 @@ public:
 
   // This method needs to be called in the dispatcher thread.
   void virtual_hid_pointing_reset(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id);
         entry && !entry->pointing().post_empty_report<virtual_hid_device_report::pointing_input>()) {
@@ -192,9 +177,7 @@ public:
 
   // This method needs to be called in the dispatcher thread.
   void publish_status(pqrs::osx::xpc::peer_id peer_id) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
       check_status_changed(peer_id, *entry);
@@ -223,6 +206,12 @@ private:
       : dispatcher_client(std::move(dispatcher)),
         callbacks_(std::make_shared<const handlers>(std::move(callbacks))) {
     dispatcher_client_constructor_exception_guard_.initialize();
+  }
+
+  void require_dispatcher_thread(const char* function) const {
+    if (!dispatcher_thread()) {
+      throw std::logic_error(fmt::format("{0} is called in wrong thread", function));
+    }
   }
 
   void start() {
@@ -383,9 +372,7 @@ private:
                    size_t report_offset,
                    size_t expected_size,
                    const virtual_device& (client_entry::*get_device)() const) {
-    if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", __func__));
-    }
+    require_dispatcher_thread(__func__);
 
     if (report_offset > buffer.size() || expected_size != buffer.size() - report_offset) {
       logger::get_logger()->warn("post_report: buffer size error");
