@@ -31,8 +31,12 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(pqrs::osx::xpc::peer_id, const virtual_hid_device_protocol::device_status&)> status_changed;
-    std::function<void(pqrs::osx::xpc::peer_id, pqrs::osx::xpc::session_id)> report_queue_overflowed;
+    std::function<void(pqrs::osx::xpc::peer_id,
+                       const virtual_hid_device_protocol::device_status&)>
+        status_changed;
+    std::function<void(pqrs::osx::xpc::peer_id,
+                       pqrs::osx::xpc::session_id)>
+        report_queue_overflowed;
   };
 
   enum class make_error {
@@ -61,7 +65,8 @@ public:
       return std::unexpected(make_error::dispatcher_unavailable);
     }
     auto result = std::unique_ptr<virtual_hid_device_service_clients_manager>(
-        new virtual_hid_device_service_clients_manager(dispatcher, std::move(parameters.handlers)));
+        new virtual_hid_device_service_clients_manager(dispatcher,
+                                                       std::move(parameters.handlers)));
     if (!result->attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -83,7 +88,8 @@ public:
   void create_client(pqrs::osx::xpc::peer_id peer_id, pqrs::osx::xpc::session_id session) {
     require_dispatcher_thread(__func__);
 
-    auto log_label = fmt::format("peer_id:{0}", peer_id);
+    auto log_label = fmt::format("peer_id:{0}",
+                                 peer_id);
 
     if (client_entries_.contains(peer_id)) {
       logger::get_logger()->debug(
@@ -93,7 +99,8 @@ public:
     }
 
     auto entry = std::make_unique<client_entry>(session);
-    client_entries_.emplace(peer_id, std::move(entry));
+    client_entries_.emplace(peer_id,
+                            std::move(entry));
 
     logger::get_logger()->debug("{0} virtual_hid_device_service_clients_manager client is added (size: {1})",
                                 log_label,
@@ -109,7 +116,8 @@ public:
   void erase_client(pqrs::osx::xpc::peer_id peer_id) {
     require_dispatcher_thread(__func__);
 
-    auto log_label = fmt::format("peer_id:{0}", peer_id);
+    auto log_label = fmt::format("peer_id:{0}",
+                                 peer_id);
 
     client_entries_.erase(peer_id);
 
@@ -124,7 +132,8 @@ public:
 
     if (auto entry = find_client(peer_id)) {
       entry->initialize_keyboard(parameters, [&] {
-        check_status_changed(peer_id, *entry);
+        check_status_changed(peer_id,
+                             *entry);
       });
     }
   }
@@ -143,7 +152,8 @@ public:
 
     if (auto entry = find_client(peer_id)) {
       entry->initialize_pointing(parameters, [&] {
-        check_status_changed(peer_id, *entry);
+        check_status_changed(peer_id,
+                             *entry);
       });
     }
   }
@@ -180,7 +190,8 @@ public:
     require_dispatcher_thread(__func__);
 
     if (auto entry = find_client(peer_id)) {
-      check_status_changed(peer_id, *entry);
+      check_status_changed(peer_id,
+                           *entry);
     }
   }
 
@@ -189,7 +200,11 @@ public:
                             const std::vector<uint8_t>& buffer,
                             size_t report_offset,
                             size_t expected_size) {
-    post_report(peer_id, buffer, report_offset, expected_size, &client_entry::keyboard);
+    post_report(peer_id,
+                buffer,
+                report_offset,
+                expected_size,
+                &client_entry::keyboard);
   }
 
   // This method needs to be called in the dispatcher thread.
@@ -197,7 +212,11 @@ public:
                             const std::vector<uint8_t>& buffer,
                             size_t report_offset,
                             size_t expected_size) {
-    post_report(peer_id, buffer, report_offset, expected_size, &client_entry::pointing);
+    post_report(peer_id,
+                buffer,
+                report_offset,
+                expected_size,
+                &client_entry::pointing);
   }
 
 private:
@@ -210,7 +229,8 @@ private:
 
   void require_dispatcher_thread(const char* function) const {
     if (!dispatcher_thread()) {
-      throw std::logic_error(fmt::format("{0} is called in wrong thread", function));
+      throw std::logic_error(fmt::format("{0} is called in wrong thread",
+                                         function));
     }
   }
 
@@ -223,9 +243,11 @@ private:
             }
             entry->retry_failed_devices([&] {
               // Publish the failed state before a replacement can become ready.
-              check_status_changed(peer_id, *entry);
+              check_status_changed(peer_id,
+                                   *entry);
             });
-            check_status_changed(peer_id, *entry);
+            check_status_changed(peer_id,
+                                 *entry);
           }
         },
         std::chrono::seconds(1));
@@ -237,7 +259,8 @@ private:
 
   class client_entry final {
   public:
-    explicit client_entry(pqrs::osx::xpc::session_id session) : session(session) {}
+    explicit client_entry(pqrs::osx::xpc::session_id session)
+        : session(session) {}
 
     const pqrs::osx::xpc::session_id session;
 
@@ -309,7 +332,8 @@ private:
       };
     }
 
-    virtual_hid_device_protocol::device_status last_status{false, false};
+    virtual_hid_device_protocol::device_status last_status{false,
+                                                           false};
 
   private:
     void create_keyboard() {
@@ -342,9 +366,12 @@ private:
       try {
         callback(args...);
       } catch (const std::exception& error) {
-        std::fprintf(stderr, "CoreHID clients manager: notification handler threw: %s\n", error.what());
+        std::fprintf(stderr,
+                     "CoreHID clients manager: notification handler threw: %s\n",
+                     error.what());
       } catch (...) {
-        std::fputs("CoreHID clients manager: notification handler threw an unknown exception\n", stderr);
+        std::fputs("CoreHID clients manager: notification handler threw an unknown exception\n",
+                   stderr);
       }
     }
   }
@@ -355,7 +382,8 @@ private:
     auto& entry = client_entries_.at(peer_id);
     const auto session = entry->session;
     entry.reset();
-    notify<&handlers::report_queue_overflowed>(peer_id, session);
+    notify<&handlers::report_queue_overflowed>(peer_id,
+                                               session);
   }
 
   void check_status_changed(pqrs::osx::xpc::peer_id peer_id,
@@ -363,7 +391,8 @@ private:
     const auto status = entry.make_status();
     if (entry.last_status != status) {
       entry.last_status = status;
-      notify<&handlers::status_changed>(peer_id, status);
+      notify<&handlers::status_changed>(peer_id,
+                                        status);
     }
   }
 

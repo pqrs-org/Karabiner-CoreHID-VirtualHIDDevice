@@ -80,7 +80,8 @@ public:
     if (!dispatcher) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
-    auto result = std::unique_ptr<client>(new client(dispatcher, std::move(parameters.handlers)));
+    auto result = std::unique_ptr<client>(new client(dispatcher,
+                                                     std::move(parameters.handlers)));
     if (!result->attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -221,7 +222,8 @@ private:
 
   struct notification_scope final {
     explicit notification_scope(client& owner) noexcept
-        : owner_(&owner), previous_(current_) {
+        : owner_(&owner),
+          previous_(current_) {
       current_ = this;
     }
     ~notification_scope() { current_ = previous_; }
@@ -238,9 +240,12 @@ private:
       try {
         callback(args...);
       } catch (const std::exception& error) {
-        std::fprintf(stderr, "CoreHID client: notification handler threw: %s\n", error.what());
+        std::fprintf(stderr,
+                     "CoreHID client: notification handler threw: %s\n",
+                     error.what());
       } catch (...) {
-        std::fputs("CoreHID client: notification handler threw an unknown exception\n", stderr);
+        std::fputs("CoreHID client: notification handler threw an unknown exception\n",
+                   stderr);
       }
     }
   }
@@ -251,7 +256,8 @@ private:
     last_virtual_hid_pointing_ready_ = false;
     last_virtual_hid_keyboard_parameters_ = std::nullopt;
     last_virtual_hid_pointing_parameters_ = std::nullopt;
-    notify_readiness(false, false);
+    notify_readiness(false,
+                     false);
   }
 
   // Run on the dispatcher, including destructor cleanup after detaching.
@@ -284,7 +290,8 @@ private:
             .client_recovery_required = [this, generation](const auto& recovery) {
               checking_session_.reset();
               if (peer_) {
-                handle_session_ended(generation, peer_->session);
+                handle_session_ended(generation,
+                                     peer_->session);
               }
               enqueue_transport_callback(generation, [this, error = recovery.error] {
                 notify<&handlers::connect_failed>(error);
@@ -313,19 +320,25 @@ private:
             },
             .session_started = [this, generation](const auto& peer) {
               if (!peer.identity || peer.identity->get_euid() != 0) {
-                client_->async_cancel_peer(peer.id, peer.session);
+                client_->async_cancel_peer(peer.id,
+                                           peer.session);
                 enqueue_transport_callback(generation, [this] {
                   notify<&handlers::warning_reported>("The XPC service is not running as root.");
                 });
                 return;
               }
 
-              check_peer_version(generation, peer);
+              check_peer_version(generation,
+                                 peer);
             },
-            .session_ended = [this, generation](const auto& peer, const auto& error) {
-              handle_session_ended(generation, peer.session, error);
+            .session_ended = [this, generation](const auto& peer,
+                                                const auto& error) {
+              handle_session_ended(generation,
+                                   peer.session,
+                                   error);
             },
-            .message_received = [this, generation](const auto& peer, const auto& buffer) {
+            .message_received = [this, generation](const auto& peer,
+                                                   const auto& buffer) {
               if (peer_ && peer_->session == peer.session) {
                 enqueue_transport_callback(generation, [this, session = peer.session, buffer] {
                   if (peer_ && peer_->session == session) {
@@ -334,12 +347,14 @@ private:
                 });
               }
             },
-            .request_received = [this](const auto& context, const auto&) {
+            .request_received = [this](const auto& context,
+                                       const auto&) {
               if ((!peer_ || peer_->session != context.peer.session) && checking_session_ != context.peer.session) {
                 return;
               }
               // A rejection during disconnect is covered by the session end.
-              static_cast<void>(client_->async_reply(context.reply, std::make_shared<const std::vector<uint8_t>>(protocol::encode_acknowledgment(false))));
+              static_cast<void>(client_->async_reply(context.reply,
+                                                     std::make_shared<const std::vector<uint8_t>>(protocol::encode_acknowledgment(false))));
             },
         },
     });
@@ -357,7 +372,8 @@ private:
         {
             .id = peer.id,
             .data = std::make_shared<const std::vector<uint8_t>>(protocol::make_version_message()),
-            .completion = [this, generation, peer](auto result, auto context) {
+            .completion = [this, generation, peer](auto result,
+                                                   auto context) {
               // The lifecycle notification reports failures that end the session.
               if (generation != transport_generation_ || checking_session_ != peer.session || context.ended_session) {
                 return;
@@ -387,7 +403,8 @@ private:
               enqueue_transport_callback(generation, [this, session = peer.session] {
                 if (peer_ && peer_->session == session) {
                   notify<&handlers::connected>();
-                  handle_status({false, false});
+                  handle_status({false,
+                                 false});
                 }
               });
             },
@@ -445,7 +462,8 @@ private:
   void handle_status(const protocol::device_status& status) {
     last_virtual_hid_keyboard_ready_ = status.keyboard_ready;
     last_virtual_hid_pointing_ready_ = status.pointing_ready;
-    notify_readiness(status.keyboard_ready, status.pointing_ready);
+    notify_readiness(status.keyboard_ready,
+                     status.pointing_ready);
   }
 
   void notify_readiness(bool keyboard_ready, bool pointing_ready) {
@@ -463,7 +481,9 @@ private:
     enqueue_to_dispatcher([this, request_buffer] {
       // Input reports describe transient state and must not be replayed after reconnection.
       if (client_ && peer_ && !submission_rejected_) {
-        handle_submission(client_->async_send(peer_->id, request_buffer, peer_->session));
+        handle_submission(client_->async_send(peer_->id,
+                                              request_buffer,
+                                              peer_->session));
       }
     });
   }
@@ -512,7 +532,8 @@ private:
         {
             .id = peer.id,
             .data = std::make_shared<const std::vector<uint8_t>>(std::move(request)),
-            .completion = [this, generation = transport_generation_, session = peer.session](auto result, auto context) {
+            .completion = [this, generation = transport_generation_, session = peer.session](auto result,
+                                                                                             auto context) {
               if (generation != transport_generation_ || !peer_ || peer_->session != session || context.ended_session ||
                   (result && protocol::is_accepted(**result))) {
                 return;
@@ -541,7 +562,9 @@ private:
 
     auto buffer = std::make_shared<std::vector<uint8_t>>(1 + sizeof(report));
     buffer->front() = std::to_underlying(type);
-    std::memcpy(buffer->data() + 1, std::addressof(report), sizeof(report));
+    std::memcpy(buffer->data() + 1,
+                std::addressof(report),
+                sizeof(report));
     return buffer;
   }
 

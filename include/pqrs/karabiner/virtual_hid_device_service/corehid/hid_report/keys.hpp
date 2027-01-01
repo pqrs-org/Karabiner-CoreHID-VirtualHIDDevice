@@ -30,7 +30,9 @@ public:
   }
 
   void clear() {
-    memset(keys_, 0, sizeof(keys_));
+    memset(keys_,
+           0,
+           sizeof(keys_));
   }
 
   void insert(uint16_t key) {
@@ -72,7 +74,9 @@ public:
     return result;
   }
 
-  bool operator==(const keys& other) const { return (memcmp(this, &other, sizeof(*this)) == 0); }
+  bool operator==(const keys& other) const { return (memcmp(this,
+                                                            &other,
+                                                            sizeof(*this)) == 0); }
   bool operator!=(const keys& other) const { return !(*this == other); }
 
 private:

@@ -25,10 +25,14 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
-  std::signal(SIGINT, SIG_IGN);
-  std::signal(SIGTERM, SIG_IGN);
-  std::signal(SIGUSR1, SIG_IGN);
-  std::signal(SIGUSR2, SIG_IGN);
+  std::signal(SIGINT,
+              SIG_IGN);
+  std::signal(SIGTERM,
+              SIG_IGN);
+  std::signal(SIGUSR1,
+              SIG_IGN);
+  std::signal(SIGUSR2,
+              SIG_IGN);
 
   umask(0022);
 
@@ -42,7 +46,8 @@ int main(int argc, char* argv[]) {
                                     pqrs::spdlog::filesystem::log_directory_perms_0755);
 
   if (const auto version = pqrs::cf::bundle::get_short_version_string()) {
-    logger::get_logger()->info("version {0}", *version);
+    logger::get_logger()->info("version {0}",
+                               *version);
   }
 
   //
@@ -63,19 +68,27 @@ int main(int argc, char* argv[]) {
   };
 
   {
-    dispatch_source_t sigint_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(sigint_source, ^{
-      logger::get_logger()->debug("SIGINT");
-      termination_handler();
-    });
+    dispatch_source_t sigint_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
+                                                             SIGINT,
+                                                             0,
+                                                             dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sigint_source,
+                                      ^{
+                                        logger::get_logger()->debug("SIGINT");
+                                        termination_handler();
+                                      });
     dispatch_resume(sigint_source);
   }
   {
-    dispatch_source_t sigterm_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(sigterm_source, ^{
-      logger::get_logger()->debug("SIGTERM");
-      termination_handler();
-    });
+    dispatch_source_t sigterm_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
+                                                              SIGTERM,
+                                                              0,
+                                                              dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sigterm_source,
+                                      ^{
+                                        logger::get_logger()->debug("SIGTERM");
+                                        termination_handler();
+                                      });
     dispatch_resume(sigterm_source);
   }
 

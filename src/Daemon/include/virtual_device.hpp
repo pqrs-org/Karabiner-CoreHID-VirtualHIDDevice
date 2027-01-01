@@ -76,15 +76,19 @@ public:
 
   // Returns false only when the report queue overflowed.
   [[nodiscard]] bool post_report(std::span<const uint8_t> report) const {
-    return !handle_ || failed() || karabiner_corehid_post_report(handle_.get(), report.data(), report.size());
+    return !handle_ || failed() || karabiner_corehid_post_report(handle_.get(),
+                                                                 report.data(),
+                                                                 report.size());
   }
 
   template <typename Report>
   [[nodiscard]] bool post_empty_report() const {
     Report report;
-    return post_report({reinterpret_cast<const uint8_t*>(&report), sizeof(report)});
+    return post_report({reinterpret_cast<const uint8_t*>(&report),
+                        sizeof(report)});
   }
 
 private:
-  std::unique_ptr<virtual_device_handle, decltype(&karabiner_corehid_release)> handle_{nullptr, karabiner_corehid_release};
+  std::unique_ptr<virtual_device_handle, decltype(&karabiner_corehid_release)> handle_{nullptr,
+                                                                                       karabiner_corehid_release};
 };

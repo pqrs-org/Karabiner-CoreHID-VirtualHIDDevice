@@ -79,7 +79,8 @@ inline void append_uint32(std::vector<uint8_t>& data, uint32_t value) {
 
 [[nodiscard]] inline std::vector<uint8_t> make_version_message(uint32_t value = version) {
   auto data = make_request(command::check_version);
-  append_uint32(data, value);
+  append_uint32(data,
+                value);
   return data;
 }
 
@@ -102,9 +103,12 @@ inline void append_uint32(std::vector<uint8_t>& data, uint32_t value) {
   }
 
   auto data = make_request(command::keyboard_initialize);
-  append_uint32(data, static_cast<uint32_t>(vendor_id));
-  append_uint32(data, static_cast<uint32_t>(product_id));
-  append_uint32(data, static_cast<uint32_t>(country_code));
+  append_uint32(data,
+                static_cast<uint32_t>(vendor_id));
+  append_uint32(data,
+                static_cast<uint32_t>(product_id));
+  append_uint32(data,
+                static_cast<uint32_t>(country_code));
   return data;
 }
 
@@ -117,8 +121,10 @@ inline void append_uint32(std::vector<uint8_t>& data, uint32_t value) {
   }
 
   auto data = make_request(command::pointing_initialize);
-  append_uint32(data, static_cast<uint32_t>(vendor_id));
-  append_uint32(data, static_cast<uint32_t>(product_id));
+  append_uint32(data,
+                static_cast<uint32_t>(vendor_id));
+  append_uint32(data,
+                static_cast<uint32_t>(product_id));
   return data;
 }
 
@@ -144,14 +150,16 @@ inline void append_uint32(std::vector<uint8_t>& data, uint32_t value) {
 }
 
 [[nodiscard]] inline std::vector<uint8_t> encode_status(const device_status& status) {
-  return {static_cast<uint8_t>(status.keyboard_ready), static_cast<uint8_t>(status.pointing_ready)};
+  return {static_cast<uint8_t>(status.keyboard_ready),
+          static_cast<uint8_t>(status.pointing_ready)};
 }
 
 [[nodiscard]] inline std::optional<device_status> read_status(std::span<const uint8_t> data) {
   if (data.size() != 2 || data[0] > 1 || data[1] > 1) {
     return std::nullopt;
   }
-  return device_status{data[0] == 1, data[1] == 1};
+  return device_status{data[0] == 1,
+                       data[1] == 1};
 }
 
 [[nodiscard]] inline std::vector<uint8_t> encode_acknowledgment(bool accepted) {

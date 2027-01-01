@@ -30,10 +30,12 @@ bool report_queue_full = false;
 virtual_device_handle* karabiner_corehid_create(const virtual_device_parameters* parameters) {
   auto device = std::make_unique<virtual_device_handle>(parameters->is_keyboard);
   if (!parameters->is_keyboard) {
-    pointing_ids = {parameters->vendor_id, parameters->product_id};
+    pointing_ids = {parameters->vendor_id,
+                    parameters->product_id};
   }
   ++live_devices;
-  peak_live_devices = std::max(peak_live_devices, live_devices);
+  peak_live_devices = std::max(peak_live_devices,
+                               live_devices);
   return device.release();
 }
 
@@ -49,7 +51,8 @@ int32_t karabiner_corehid_status(virtual_device_handle*) {
 bool karabiner_corehid_post_report(virtual_device_handle* device,
                                    const uint8_t* report,
                                    size_t size) {
-  if (std::exchange(report_queue_full, false)) {
+  if (std::exchange(report_queue_full,
+                    false)) {
     return false;
   }
   if (device->is_keyboard && size > 0) {
@@ -107,7 +110,8 @@ bool check_device_replacement() {
     device.initialize_pointing(pointing);
   }
   if (live_devices != 0 || peak_live_devices != 1) {
-    std::fprintf(stderr, "device replacement overlapped native lifetimes\n");
+    std::fprintf(stderr,
+                 "device replacement overlapped native lifetimes\n");
     return false;
   }
   return true;
@@ -145,7 +149,8 @@ bool check_service_factories(const std::shared_ptr<pqrs::dispatcher::dispatcher>
 
   // Anonymous listeners avoid the installed daemon and launchd configuration.
   {
-    auto created_server = server::make({.dispatcher = dispatcher, .options = {}});
+    auto created_server = server::make({.dispatcher = dispatcher,
+                                        .options = {}});
     ok &= created_server.has_value();
   }
 
@@ -158,27 +163,32 @@ bool check_service_factories(const std::shared_ptr<pqrs::dispatcher::dispatcher>
     auto created_manager = manager::make({
         .dispatcher = dispatcher,
         .handlers = {
-            .status_changed = [&](auto, const auto& status) {
-              if (status.keyboard_ready && !std::exchange(delivered, true)) {
+            .status_changed = [&](auto,
+                                  const auto& status) {
+              if (status.keyboard_ready && !std::exchange(delivered,
+                                                          true)) {
                 notified.set_value();
               }
             },
         },
     });
     owner = std::move(created_manager).value();
-    owner->create_client(pqrs::osx::xpc::peer_id{99}, pqrs::osx::xpc::session_id{99});
+    owner->create_client(pqrs::osx::xpc::peer_id{99},
+                         pqrs::osx::xpc::session_id{99});
     const pqrs::karabiner::virtual_hid_device_service::corehid::virtual_hid_keyboard_parameters keyboard{
         pqrs::hid::vendor_id::value_t{1},
         pqrs::hid::product_id::value_t{2},
         pqrs::hid::country_code::us,
     };
-    owner->initialize_keyboard(pqrs::osx::xpc::peer_id{99}, keyboard);
+    owner->initialize_keyboard(pqrs::osx::xpc::peer_id{99},
+                               keyboard);
   });
   ok &= ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
   owner.reset();
   ok &= live_devices == 0;
   if (!ok) {
-    std::fprintf(stderr, "CoreHID service factory checks failed\n");
+    std::fprintf(stderr,
+                 "CoreHID service factory checks failed\n");
   }
   return ok;
 }
@@ -187,16 +197,34 @@ bool check_protocol() {
   using namespace pqrs::karabiner::virtual_hid_device_service::corehid;
 
   const auto version_message = protocol::make_version_message();
-  bool ok = version_message == std::vector<uint8_t>{0, 1, 0, 0, 0};
+  bool ok = version_message == std::vector<uint8_t>{0,
+                                                    1,
+                                                    0,
+                                                    0,
+                                                    0};
   ok &= protocol::read_version(version_message) == protocol::version;
   const auto extended_version_message = protocol::make_version_message(0x12345678);
-  ok &= extended_version_message == std::vector<uint8_t>{0, 0x78, 0x56, 0x34, 0x12};
+  ok &= extended_version_message == std::vector<uint8_t>{0,
+                                                         0x78,
+                                                         0x56,
+                                                         0x34,
+                                                         0x12};
   ok &= protocol::read_version(extended_version_message) == 0x12345678;
   constexpr auto max_version = std::numeric_limits<uint32_t>::max();
   ok &= protocol::read_version(protocol::make_version_message(max_version)) == max_version;
-  ok &= !protocol::read_version(std::array<uint8_t, 2>{0, 1});
-  ok &= !protocol::read_version(std::array<uint8_t, 5>{1, 1, 0, 0, 0});
-  ok &= !protocol::read_version(std::array<uint8_t, 6>{0, 1, 0, 0, 0, 0});
+  ok &= !protocol::read_version(std::array<uint8_t, 2>{0,
+                                                       1});
+  ok &= !protocol::read_version(std::array<uint8_t, 5>{1,
+                                                       1,
+                                                       0,
+                                                       0,
+                                                       0});
+  ok &= !protocol::read_version(std::array<uint8_t, 6>{0,
+                                                       1,
+                                                       0,
+                                                       0,
+                                                       0,
+                                                       0});
 
   using hid_report::report_id;
   using protocol::report_type;
@@ -243,20 +271,31 @@ bool check_protocol() {
       pqrs::hid::vendor_id::value_t{0x12345678},
       pqrs::hid::product_id::value_t{0x90abcdef},
   };
-  const auto pointing_wire_data = std::vector<uint8_t>{4, 0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90};
+  const auto pointing_wire_data = std::vector<uint8_t>{4,
+                                                       0x78,
+                                                       0x56,
+                                                       0x34,
+                                                       0x12,
+                                                       0xef,
+                                                       0xcd,
+                                                       0xab,
+                                                       0x90};
   ok &= protocol::make_request(pointing) == pointing_wire_data;
   ok &= protocol::read_pointing_parameters(std::span(pointing_wire_data).subspan(1)) == pointing;
   ok &= !protocol::read_pointing_parameters(pointing_wire_data);
 
-  const protocol::device_status status{true, false};
+  const protocol::device_status status{true,
+                                       false};
   ok &= protocol::read_status(protocol::encode_status(status)) == status;
-  ok &= !protocol::read_status(std::array<uint8_t, 2>{1, 2});
+  ok &= !protocol::read_status(std::array<uint8_t, 2>{1,
+                                                      2});
   ok &= !protocol::read_status(std::array<uint8_t, 1>{1});
   ok &= protocol::is_accepted(protocol::encode_acknowledgment(true));
   ok &= !protocol::is_accepted(protocol::encode_acknowledgment(false));
   ok &= !protocol::is_accepted(version_message);
   if (!ok) {
-    std::fprintf(stderr, "XPC protocol checks failed\n");
+    std::fprintf(stderr,
+                 "XPC protocol checks failed\n");
   }
   return ok;
 }
@@ -274,7 +313,9 @@ bool check_constructor(const char* name,
       if (failures == 0) {
         return false;
       }
-      std::printf("%s: recovered from %d allocation failures\n", name, failures);
+      std::printf("%s: recovered from %d allocation failures\n",
+                  name,
+                  failures);
       return true;
     } catch (const std::bad_alloc&) {
       allocations_before_failure = -1;
@@ -282,13 +323,16 @@ bool check_constructor(const char* name,
     }
   }
   allocations_before_failure = -1;
-  std::fprintf(stderr, "%s: never completed construction\n", name);
+  std::fprintf(stderr,
+               "%s: never completed construction\n",
+               name);
   return false;
 }
 } // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && std::strcmp(argv[1], "--client-self-destruction") == 0) {
+  if (argc == 2 && std::strcmp(argv[1],
+                               "--client-self-destruction") == 0) {
     return client_lifecycle_test::self_destruction_probe();
   }
   pqrs::dispatcher::extra::initialize_shared_dispatcher(
@@ -319,12 +363,15 @@ int main(int argc, char* argv[]) {
     task.enqueue_to_dispatcher([&] {
       auto ok = check_constructor("client_entry", [&] {
         auto manager = virtual_hid_device_service_clients_manager::make({.dispatcher = dispatcher}).value();
-        manager->create_client(pqrs::osx::xpc::peer_id{1}, pqrs::osx::xpc::session_id{11});
+        manager->create_client(pqrs::osx::xpc::peer_id{1},
+                               pqrs::osx::xpc::session_id{11});
         return manager;
       });
 
       ok &= check_constructor("service server setup", [&] {
-        return virtual_hid_device_service_server::make({.dispatcher = dispatcher, .options = {}}).value();
+        return virtual_hid_device_service_server::make({.dispatcher = dispatcher,
+                                                        .options = {}})
+            .value();
       });
 
       using namespace pqrs::karabiner::virtual_hid_device_service::corehid;
@@ -343,11 +390,15 @@ int main(int argc, char* argv[]) {
       auto created_manager = virtual_hid_device_service_clients_manager::make({
           .dispatcher = dispatcher,
           .handlers = {
-              .status_changed = [&](auto peer_id, const auto& response) {
-                status_updates.emplace_back(peer_id, response);
+              .status_changed = [&](auto peer_id,
+                                    const auto& response) {
+                status_updates.emplace_back(peer_id,
+                                            response);
               },
-              .report_queue_overflowed = [&](auto peer_id, auto session) {
-                disconnected_sessions.emplace_back(peer_id, session);
+              .report_queue_overflowed = [&](auto peer_id,
+                                             auto session) {
+                disconnected_sessions.emplace_back(peer_id,
+                                                   session);
                 ok &= !manager->has_client(peer_id);
                 ok &= live_devices == 1;
               },
@@ -355,8 +406,10 @@ int main(int argc, char* argv[]) {
       });
       manager = std::move(created_manager).value();
       ok &= !manager->has_client(keyboard_peer);
-      manager->create_client(keyboard_peer, keyboard_session);
-      manager->create_client(pointing_peer, pointing_session);
+      manager->create_client(keyboard_peer,
+                             keyboard_session);
+      manager->create_client(pointing_peer,
+                             pointing_session);
       ok &= manager->has_client(keyboard_peer) && manager->has_client(pointing_peer);
       ok &= status_updates.empty();
       const pqrs::hid::vendor_id::value_t vendor_id{0x16c0};
@@ -365,81 +418,127 @@ int main(int argc, char* argv[]) {
           pqrs::hid::product_id::value_t{0x27db},
           pqrs::hid::country_code::not_supported,
       };
-      manager->initialize_keyboard(keyboard_peer, keyboard_parameters);
-      const virtual_hid_pointing_parameters pointing_parameters{vendor_id, pqrs::hid::product_id::value_t{0x27da}};
-      manager->initialize_pointing(pointing_peer, pointing_parameters);
-      ok &= pointing_ids == std::array<uint32_t, 2>{0x16c0, 0x27da};
+      manager->initialize_keyboard(keyboard_peer,
+                                   keyboard_parameters);
+      const virtual_hid_pointing_parameters pointing_parameters{vendor_id,
+                                                                pqrs::hid::product_id::value_t{0x27da}};
+      manager->initialize_pointing(pointing_peer,
+                                   pointing_parameters);
+      ok &= pointing_ids == std::array<uint32_t, 2>{0x16c0,
+                                                    0x27da};
       manager->publish_status(keyboard_peer);
       manager->publish_status(pointing_peer);
       ok &= status_updates == std::vector<status_update>{
-                                  {keyboard_peer, {true, false}},
-                                  {pointing_peer, {false, true}},
+                                  {keyboard_peer, {true,
+                                                   false}},
+                                  {pointing_peer, {false,
+                                                   true}},
                               };
       status_updates.clear();
-      manager->initialize_keyboard(keyboard_peer, keyboard_parameters);
-      manager->initialize_pointing(pointing_peer, pointing_parameters);
+      manager->initialize_keyboard(keyboard_peer,
+                                   keyboard_parameters);
+      manager->initialize_pointing(pointing_peer,
+                                   pointing_parameters);
       ok &= status_updates.empty();
 
       // Even an immediately ready replacement must be reported after the not-ready state.
       auto custom_keyboard_parameters = keyboard_parameters;
       custom_keyboard_parameters.set_product_id(pqrs::hid::product_id::value_t{0x27de});
-      manager->initialize_keyboard(keyboard_peer, custom_keyboard_parameters);
+      manager->initialize_keyboard(keyboard_peer,
+                                   custom_keyboard_parameters);
       manager->publish_status(keyboard_peer);
       const virtual_hid_pointing_parameters custom_pointing_parameters{
           pqrs::hid::vendor_id::value_t{0x1234},
           pqrs::hid::product_id::value_t{0xabcd},
       };
-      manager->initialize_pointing(pointing_peer, custom_pointing_parameters);
-      ok &= pointing_ids == std::array<uint32_t, 2>{0x1234, 0xabcd};
+      manager->initialize_pointing(pointing_peer,
+                                   custom_pointing_parameters);
+      ok &= pointing_ids == std::array<uint32_t, 2>{0x1234,
+                                                    0xabcd};
       manager->publish_status(pointing_peer);
       ok &= status_updates == std::vector<status_update>{
-                                  {keyboard_peer, {false, false}},
-                                  {keyboard_peer, {true, false}},
-                                  {pointing_peer, {false, false}},
-                                  {pointing_peer, {false, true}},
+                                  {keyboard_peer, {false,
+                                                   false}},
+                                  {keyboard_peer, {true,
+                                                   false}},
+                                  {pointing_peer, {false,
+                                                   false}},
+                                  {pointing_peer, {false,
+                                                   true}},
                               };
       ok &= live_devices == 2;
-      std::vector<uint8_t> report(sizeof(hid_report::keyboard_input), 1);
-      manager->post_keyboard_report(keyboard_peer, report, 1, report.size());
-      manager->post_keyboard_report(pointing_peer, report, 0, report.size());
-      manager->post_keyboard_report(keyboard_peer, report, 0, report.size());
+      std::vector<uint8_t> report(sizeof(hid_report::keyboard_input),
+                                  1);
+      manager->post_keyboard_report(keyboard_peer,
+                                    report,
+                                    1,
+                                    report.size());
+      manager->post_keyboard_report(pointing_peer,
+                                    report,
+                                    0,
+                                    report.size());
+      manager->post_keyboard_report(keyboard_peer,
+                                    report,
+                                    0,
+                                    report.size());
       manager->virtual_hid_keyboard_reset(keyboard_peer);
-      ok &= posted_keyboard_reports == std::vector<uint8_t>{1, 1, 2, 4, 3, 7};
+      ok &= posted_keyboard_reports == std::vector<uint8_t>{1,
+                                                            1,
+                                                            2,
+                                                            4,
+                                                            3,
+                                                            7};
       manager->erase_client(keyboard_peer);
       ok &= !manager->has_client(keyboard_peer);
       ok &= live_devices == 1;
       manager->terminate_pointing(pointing_peer);
       ok &= live_devices == 0;
 
-      manager->create_client(keyboard_peer, keyboard_session);
-      manager->initialize_keyboard(keyboard_peer, keyboard_parameters);
-      manager->initialize_pointing(keyboard_peer, pointing_parameters);
-      manager->initialize_pointing(pointing_peer, pointing_parameters);
+      manager->create_client(keyboard_peer,
+                             keyboard_session);
+      manager->initialize_keyboard(keyboard_peer,
+                                   keyboard_parameters);
+      manager->initialize_pointing(keyboard_peer,
+                                   pointing_parameters);
+      manager->initialize_pointing(pointing_peer,
+                                   pointing_parameters);
       report_queue_full = true;
-      manager->post_keyboard_report(keyboard_peer, report, 0, report.size());
-      ok &= disconnected_sessions == std::vector<disconnected_session>{{keyboard_peer, keyboard_session}};
+      manager->post_keyboard_report(keyboard_peer,
+                                    report,
+                                    0,
+                                    report.size());
+      ok &= disconnected_sessions == std::vector<disconnected_session>{{keyboard_peer,
+                                                                        keyboard_session}};
       ok &= manager->has_client(pointing_peer);
 
       // A version check queued before the disconnect cannot recreate the client.
-      manager->create_client(keyboard_peer, keyboard_session);
-      manager->initialize_keyboard(keyboard_peer, keyboard_parameters);
+      manager->create_client(keyboard_peer,
+                             keyboard_session);
+      manager->initialize_keyboard(keyboard_peer,
+                                   keyboard_parameters);
       ok &= !manager->has_client(keyboard_peer);
       ok &= live_devices == 1;
 
       manager->erase_client(keyboard_peer);
-      manager->create_client(keyboard_peer, replacement_keyboard_session);
-      manager->initialize_keyboard(keyboard_peer, keyboard_parameters);
-      manager->initialize_pointing(keyboard_peer, pointing_parameters);
+      manager->create_client(keyboard_peer,
+                             replacement_keyboard_session);
+      manager->initialize_keyboard(keyboard_peer,
+                                   keyboard_parameters);
+      manager->initialize_pointing(keyboard_peer,
+                                   pointing_parameters);
       const auto reports_before_reset = posted_keyboard_reports.size();
       report_queue_full = true;
       manager->virtual_hid_keyboard_reset(keyboard_peer);
       ok &= disconnected_sessions == std::vector<disconnected_session>{
-                                         {keyboard_peer, keyboard_session},
-                                         {keyboard_peer, replacement_keyboard_session},
+                                         {keyboard_peer,
+                                          keyboard_session},
+                                         {keyboard_peer,
+                                          replacement_keyboard_session},
                                      };
       ok &= posted_keyboard_reports.size() == reports_before_reset;
       if (!ok) {
-        std::fprintf(stderr, "CoreHID client lifecycle checks failed\n");
+        std::fprintf(stderr,
+                     "CoreHID client lifecycle checks failed\n");
       }
       result.set_value(ok);
     });

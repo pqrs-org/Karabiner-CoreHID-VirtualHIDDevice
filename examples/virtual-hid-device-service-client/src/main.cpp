@@ -36,8 +36,12 @@ int main() {
   // shutdown can safely stop clients and join the worker threads.
   sigset_t signals;
   sigemptyset(&signals);
-  sigaddset(&signals, SIGINT);
-  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+  sigaddset(&signals,
+            SIGINT);
+  if (const auto error = pthread_sigmask(SIG_BLOCK,
+                                         &signals,
+                                         nullptr);
+      error != 0) {
     std::cerr << "pthread_sigmask failed: " << std::strerror(error) << std::endl;
     return EXIT_FAILURE;
   }
@@ -222,7 +226,8 @@ int main() {
 
   {
     struct startup_task final : pqrs::dispatcher::dispatcher_client {
-      startup_task() : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {}
+      startup_task()
+          : dispatcher_client(pqrs::dispatcher::extra::get_shared_dispatcher()) {}
       ~startup_task() override { detach_from_dispatcher(); }
     } startup;
     auto task = std::make_shared<std::packaged_task<void()>>([&] {
@@ -230,13 +235,17 @@ int main() {
           .dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher(),
           .handlers = std::move(handlers1),
       });
-      if (!first) { throw std::runtime_error(std::string(client::make_error_message(first.error()))); }
+      if (!first) {
+        throw std::runtime_error(std::string(client::make_error_message(first.error())));
+      }
       client1 = std::move(*first);
       auto second = client::make({
           .dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher(),
           .handlers = std::move(handlers2),
       });
-      if (!second) { throw std::runtime_error(std::string(client::make_error_message(second.error()))); }
+      if (!second) {
+        throw std::runtime_error(std::string(client::make_error_message(second.error())));
+      }
       client2 = std::move(*second);
     });
     auto ready = task->get_future();
@@ -260,7 +269,8 @@ int main() {
   std::cout << "Mach service: " << pqrs::karabiner::virtual_hid_device_service::corehid::constants::get_mach_service_name() << std::endl;
 
   int received_signal = 0;
-  const auto wait_error = sigwait(&signals, &received_signal);
+  const auto wait_error = sigwait(&signals,
+                                  &received_signal);
   if (wait_error != 0) {
     std::cerr << "sigwait failed: " << std::strerror(wait_error) << std::endl;
   }
